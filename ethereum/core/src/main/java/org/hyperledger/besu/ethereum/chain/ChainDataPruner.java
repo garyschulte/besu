@@ -91,6 +91,29 @@ public class ChainDataPruner implements BlockAddedObserver {
     return lowestRetained(chainHead + config.chainPruningFrequency());
   }
 
+  /**
+   * Records that the blocks below the given one were never stored, so that pruning starts there
+   * instead of walking every one of them: a sync that only downloads the retained window leaves
+   * nothing below it to delete. No-op unless chain pruning is enabled; marks never go down.
+   *
+   * @param lowestStored the lowest block whose body and receipts are stored
+   */
+  public void skipUnstoredBlocks(final long lowestStored) {
+    if (pruningMode != PruningMode.CHAIN_PRUNING) {
+      return;
+    }
+    final KeyValueStorageTransaction tx = prunerStorage.startTransaction();
+    if (config.isBlockPruningEnabled()
+        && prunerStorage.getChainPruningMark().orElse(1L) < lowestStored) {
+      prunerStorage.setChainPruningMark(tx, lowestStored);
+    }
+    if (config.isBalPruningEnabled()
+        && prunerStorage.getBalPruningMark().orElse(1L) < lowestStored) {
+      prunerStorage.setBalPruningMark(tx, lowestStored);
+    }
+    tx.commit();
+  }
+
   // the lowest block whose body and receipts stay in place at this chain head
   private long lowestRetained(final long chainHead) {
     if (pruningMode == PruningMode.PRE_MERGE_PRUNING) {

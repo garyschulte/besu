@@ -536,6 +536,49 @@ public class SnapSyncChainDownloader
             });
   }
 
+  /**
+   * With chain pruning enabled, the bodies and receipts below the retained window would be pruned
+   * right after they are imported: start Stage 2 at the lowest retained block instead of
+   * downloading them. Applies only when the checkpoint is a proof-of-stake block, so that every
+   * skipped block adds no difficulty and the block below the new start has the checkpoint's total
+   * difficulty, which the forward import needs from its parent.
+   *
+   * @param state the chain sync state, Stage 1 complete
+   * @param anchor the block Stage 2 would start above
+   * @return the block Stage 2 starts above
+   */
+  private long skipToRetainedWindow(final ChainSyncState state, final long anchor) {
+    final Optional<ChainDataPruner> pruner = pipelineFactory.chainDataPruner;
+    // null when the factory is a mock
+    if (pruner == null || pruner.isEmpty()) {
+      return anchor;
+    }
+    final long pivot = state.pivotBlockHeader().getNumber();
+    final long lowestRetained = pruner.get().lowestToBackfill(pivot);
+    final long newAnchor = lowestRetained - 1;
+    if (newAnchor <= anchor || newAnchor >= pivot) {
+      return anchor;
+    }
+    final BlockHeader checkpoint = state.bodyCheckpoint();
+    if (!checkpoint.getDifficulty().isZero()) {
+      return anchor;
+    }
+    final Optional<Difficulty> checkpointTotalDifficulty =
+        blockchain.getTotalDifficultyByHash(checkpoint.getHash());
+    final Optional<BlockHeader> newAnchorHeader = blockchain.getBlockHeader(newAnchor);
+    if (checkpointTotalDifficulty.isEmpty() || newAnchorHeader.isEmpty()) {
+      return anchor;
+    }
+    // proof-of-stake headers only: one total difficulty fits all of them
+    blockchain.storeBlockHeaders(List.of(newAnchorHeader.get()), checkpointTotalDifficulty.get());
+    pruner.get().skipUnstoredBlocks(lowestRetained);
+    LOG.info(
+        "Chain pruning retains blocks from {}: downloading bodies and receipts from there instead of {}",
+        lowestRetained,
+        anchor + 1);
+    return newAnchor;
+  }
+
   private long forwardDownloadAnchor(final ChainSyncState state) {
     final BlockHeader chainHead = blockchain.getChainHeadHeader();
     if (headerIsOnCanonicalChain(chainHead)
@@ -577,7 +620,7 @@ public class SnapSyncChainDownloader
 
   private CompletableFuture<Void> runStage2ForwardBodiesAndReceipts(final ChainSyncState state) {
 
-    final long stage2StartBlock = forwardDownloadAnchor(state);
+    final long stage2StartBlock = skipToRetainedWindow(state, forwardDownloadAnchor(state));
 
     final BlockHeader pivotBlockHeader = state.pivotBlockHeader();
     final long pivotBlockNumber = pivotBlockHeader.getNumber();
