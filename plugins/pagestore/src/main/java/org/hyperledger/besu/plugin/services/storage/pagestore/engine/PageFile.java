@@ -1,0 +1,487 @@
+/*
+ * Copyright contributors to Besu.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.hyperledger.besu.plugin.services.storage.pagestore.engine;
+
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
+import java.util.BitSet;
+
+/**
+ * A file of fixed size pages, stored as one file per {@link #CHUNK_SIZE} bytes ("name.00000",
+ * "name.00001", ...). Reads go through a memory mapping of each chunk file (a page never straddles
+ * two chunks); writes go through positional file writes, which never read a page from disk before
+ * overwriting it the way a store to a mapped page does.
+ *
+ * <p>Why one file per chunk: on macOS an fsync of a file walks every cached page of that file and,
+ * while it runs, blocks writes to the file and page faults in mappings of it. With a single file of
+ * hundreds of GB, mostly cached, each checkpoint stalled all readers for seconds. A checkpoint now
+ * syncs only the chunk files written since the previous one, and readers of the others never wait.
+ *
+ * <p>All file I/O uses {@link RandomAccessFile} streams: unlike a {@link FileChannel} they are not
+ * closed for everyone when a thread doing I/O on them is interrupted. Channels are used only to map
+ * chunks, with the interrupt status held back meanwhile.
+ *
+ * <p>The chunk arrays are copied when they grow and published through a volatile field, so readers
+ * never lock.
+ */
+public final class PageFile implements AutoCloseable {
+
+  /** Bytes per chunk file and mapping. */
+  public static final long CHUNK_SIZE = 1L << 30;
+
+  private final Path base;
+  private final Arena arena;
+  private final int pageSize;
+  private final int pageShift;
+  private final int chunkShift; // pid >>> chunkShift = chunk index
+  private final long pageInChunkMask;
+  private volatile MemorySegment[] chunks;
+  private volatile RandomAccessFile[] files;
+  // raw read-only descriptors per chunk, for pread (no Java lock, not closed by interrupts)
+  private volatile int[] fds = new int[0];
+  // chunks written since the last sync, and whether chunk files were created since then
+  private final BitSet dirty = new BitSet();
+  private boolean created;
+  // held while fsyncing: sync() waits for a background flush of a chunk it no longer sees dirty
+  private final Object syncLock = new Object();
+  private volatile Thread flusher;
+
+  public PageFile(final Path base, final int pageSize) {
+    if (Integer.bitCount(pageSize) != 1 || pageSize < 4096 || pageSize > 65536) {
+      throw new IllegalArgumentException("page size must be a power of two in [4096, 65536]");
+    }
+    this.base = base;
+    this.pageSize = pageSize;
+    this.pageShift = Integer.numberOfTrailingZeros(pageSize);
+    this.chunkShift = 30 - pageShift;
+    this.pageInChunkMask = (1L << chunkShift) - 1;
+    this.arena = Arena.ofShared();
+    this.chunks = new MemorySegment[0];
+    this.files = new RandomAccessFile[0];
+    try {
+      splitLegacy();
+      int n = 0;
+      while (Files.exists(chunkPath(n))) {
+        n++;
+      }
+      if (n > 0) {
+        ensureMapped((long) n << chunkShift);
+      }
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private Path chunkPath(final int i) {
+    return base.resolveSibling(base.getFileName() + String.format(".%05d", i));
+  }
+
+  /**
+   * Splits a single-file store (the earlier layout) into chunk files, from the end, truncating the
+   * single file as it goes so the split needs only one chunk of free space. Resumable: a chunk file
+   * is written to a temporary name and renamed once complete, before the single file is truncated.
+   */
+  private void splitLegacy() throws IOException {
+    if (!Files.exists(base)) {
+      return;
+    }
+    final long t0 = System.nanoTime();
+    final byte[] buf = new byte[8 << 20];
+    try (RandomAccessFile legacy = new RandomAccessFile(base.toFile(), "rw")) {
+      final long length = legacy.length();
+      final int n = (int) ((length + CHUNK_SIZE - 1) / CHUNK_SIZE);
+      for (int i = n - 1; i >= 0; i--) {
+        final long start = (long) i * CHUNK_SIZE;
+        final Path tmp = chunkPath(i).resolveSibling(chunkPath(i).getFileName() + ".tmp");
+        if (!Files.exists(chunkPath(i))) {
+          try (RandomAccessFile out = new RandomAccessFile(tmp.toFile(), "rw")) {
+            out.setLength(CHUNK_SIZE);
+            final long end = Math.min(length, start + CHUNK_SIZE);
+            for (long pos = start; pos < end; pos += buf.length) {
+              final int len = (int) Math.min(buf.length, end - pos);
+              legacy.seek(pos);
+              legacy.readFully(buf, 0, len);
+              if (!allZero(buf, len)) { // keep holes sparse
+                out.seek(pos - start);
+                out.write(buf, 0, len);
+              }
+            }
+            out.getFD().sync();
+          }
+          Files.move(tmp, chunkPath(i));
+        }
+        legacy.setLength(start);
+      }
+    }
+    Files.delete(base);
+    syncDirectory();
+    System.err.printf(
+        "pagestore: split %s into chunk files in %.1fs%n", base, (System.nanoTime() - t0) / 1e9);
+  }
+
+  private static boolean allZero(final byte[] b, final int len) {
+    for (int i = 0; i < len; i++) {
+      if (b[i] != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public int pageSize() {
+    return pageSize;
+  }
+
+  public int pageShift() {
+    return pageShift;
+  }
+
+  public long fileSize() {
+    return (long) files.length * CHUNK_SIZE;
+  }
+
+  /** Makes sure pages [0, pageCount) are mapped, creating (sparse) chunk files as needed. */
+  public synchronized void ensureMapped(final long pageCount) {
+    final long needChunks = (pageCount + pageInChunkMask) >>> chunkShift;
+    final MemorySegment[] current = chunks;
+    if (needChunks <= current.length) {
+      return;
+    }
+    final MemorySegment[] grown = Arrays.copyOf(current, (int) needChunks);
+    final RandomAccessFile[] grownFiles = Arrays.copyOf(files, (int) needChunks);
+    final int[] grownFds = Arrays.copyOf(fds, (int) needChunks);
+    try {
+      for (int i = current.length; i < needChunks; i++) {
+        final Path p = chunkPath(i);
+        final boolean exists = Files.exists(p);
+        final RandomAccessFile raf = new RandomAccessFile(p.toFile(), "rw");
+        if (raf.length() < CHUNK_SIZE) {
+          // reads of a mapping beyond the end of the file fault: extend first
+          raf.setLength(CHUNK_SIZE);
+        }
+        if (!exists) {
+          synchronized (dirty) {
+            created = true;
+          }
+        }
+        grownFiles[i] = raf;
+        grown[i] = map(raf);
+        grownFds[i] = openReadOnly(p);
+      }
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    files = grownFiles;
+    fds = grownFds;
+    chunks = grown;
+  }
+
+  // madvise advice for the mappings, from -Dpagestore.madvise=random|normal (default: none given)
+  private static final int ADVICE =
+      switch (System.getProperty("pagestore.madvise", "")) {
+        case "random" -> 1; // MADV_RANDOM on both macOS and Linux
+        case "normal" -> 0;
+        default -> -1;
+      };
+  private static final java.lang.invoke.MethodHandle MADVISE = madviseHandle();
+
+  private static java.lang.invoke.MethodHandle madviseHandle() {
+    if (ADVICE < 0) {
+      return null;
+    }
+    final java.lang.foreign.Linker linker = java.lang.foreign.Linker.nativeLinker();
+    return linker
+        .defaultLookup()
+        .find("madvise")
+        .map(
+            f ->
+                linker.downcallHandle(
+                    f,
+                    java.lang.foreign.FunctionDescriptor.of(
+                        java.lang.foreign.ValueLayout.JAVA_INT,
+                        java.lang.foreign.ValueLayout.ADDRESS,
+                        java.lang.foreign.ValueLayout.JAVA_LONG,
+                        java.lang.foreign.ValueLayout.JAVA_INT)))
+        .orElse(null);
+  }
+
+  private static void advise(final MemorySegment m) {
+    if (MADVISE == null) {
+      return;
+    }
+    try {
+      final int rc = (int) MADVISE.invokeExact(m, m.byteSize(), ADVICE);
+      if (rc != 0) {
+        System.err.println("pagestore: madvise failed: " + rc);
+      }
+    } catch (final Throwable t) {
+      System.err.println("pagestore: madvise failed: " + t);
+    }
+  }
+
+  private static final java.lang.foreign.Linker LINKER = java.lang.foreign.Linker.nativeLinker();
+  private static final java.lang.invoke.MethodHandle OPEN =
+      LINKER.downcallHandle(
+          LINKER.defaultLookup().find("open").orElseThrow(),
+          java.lang.foreign.FunctionDescriptor.of(
+              java.lang.foreign.ValueLayout.JAVA_INT,
+              java.lang.foreign.ValueLayout.ADDRESS,
+              java.lang.foreign.ValueLayout.JAVA_INT));
+  private static final java.lang.invoke.MethodHandle CLOSE =
+      LINKER.downcallHandle(
+          LINKER.defaultLookup().find("close").orElseThrow(),
+          java.lang.foreign.FunctionDescriptor.of(
+              java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_INT));
+  private static final java.lang.invoke.MethodHandle PREAD =
+      LINKER.downcallHandle(
+          LINKER.defaultLookup().find("pread").orElseThrow(),
+          java.lang.foreign.FunctionDescriptor.of(
+              java.lang.foreign.ValueLayout.JAVA_LONG,
+              java.lang.foreign.ValueLayout.JAVA_INT,
+              java.lang.foreign.ValueLayout.ADDRESS,
+              java.lang.foreign.ValueLayout.JAVA_LONG,
+              java.lang.foreign.ValueLayout.JAVA_LONG));
+
+  private static int openReadOnly(final Path p) throws IOException {
+    try (Arena a = Arena.ofConfined()) {
+      final int fd = (int) OPEN.invokeExact(a.allocateFrom(p.toAbsolutePath().toString()), 0);
+      if (fd < 0) {
+        throw new IOException("open failed: " + p);
+      }
+      return fd;
+    } catch (final IOException e) {
+      throw e;
+    } catch (final Throwable t) {
+      throw new IOException(t);
+    }
+  }
+
+  /**
+   * Reads len bytes from page pid on into dst (native memory) with pread: a cold page costs a
+   * device read, where a page fault through the mapping costs several times more on macOS. The
+   * range must not span chunks.
+   */
+  public void read(final long pid, final MemorySegment dst, final long len) {
+    final int fd = fds[(int) (pid >>> chunkShift)];
+    long done = 0;
+    long pos = offset(pid);
+    int retries = 0;
+    try {
+      while (done < len) {
+        final long n = (long) PREAD.invokeExact(fd, dst.asSlice(done), len - done, pos);
+        if (n > 0) {
+          done += n;
+          pos += n;
+        } else if (n == 0 || ++retries > 8) { // EOF or repeated errors (EINTR is retried)
+          throw new UncheckedIOException(new IOException("pread failed at page " + pid));
+        }
+      }
+    } catch (final UncheckedIOException e) {
+      throw e;
+    } catch (final Throwable t) {
+      throw new IllegalStateException(t);
+    }
+  }
+
+  /** Pages per chunk. */
+  public long pagesPerChunk() {
+    return pageInChunkMask + 1;
+  }
+
+  private MemorySegment map(final RandomAccessFile raf) throws IOException {
+    // map() is interruptible: hold the interrupt status back while it runs
+    final boolean interrupted = Thread.interrupted();
+    try {
+      final MemorySegment m =
+          raf.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, CHUNK_SIZE, arena);
+      advise(m);
+      return m;
+    } catch (final ClosedChannelException e) {
+      throw new IOException("chunk channel closed while mapping", e);
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /** The chunk that holds the page. */
+  public MemorySegment segment(final long pid) {
+    return chunks[(int) (pid >>> chunkShift)];
+  }
+
+  /** Byte offset of the page within its chunk. */
+  public long offset(final long pid) {
+    return (pid & pageInChunkMask) << pageShift;
+  }
+
+  /** Writes bytes [off, off + len) of an array at page pid; the run may span chunks. */
+  public void write(final long pid, final byte[] src, final int off, final int len) {
+    long pos = pid << pageShift;
+    int at = off;
+    int left = len;
+    try {
+      while (left > 0) {
+        final int chunk = (int) (pos / CHUNK_SIZE);
+        final long inChunk = pos % CHUNK_SIZE;
+        final int n = (int) Math.min(left, CHUNK_SIZE - inChunk);
+        // marked before the write: a sync called after the write returns covers it
+        synchronized (dirty) {
+          dirty.set(chunk);
+        }
+        final RandomAccessFile raf = files[chunk];
+        synchronized (raf) {
+          raf.seek(inChunk);
+          raf.write(src, at, n);
+        }
+        pos += n;
+        at += n;
+        left -= n;
+      }
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  /**
+   * Makes everything written so far durable: syncs only the chunk files written since.
+   *
+   * @return the number of chunk files synced
+   */
+  public int sync() {
+    synchronized (syncLock) {
+      final BitSet toSync;
+      final boolean dir;
+      synchronized (dirty) {
+        toSync = (BitSet) dirty.clone();
+        dirty.clear();
+        dir = created;
+        created = false;
+      }
+      final RandomAccessFile[] fs = files;
+      try {
+        for (int i = toSync.nextSetBit(0); i >= 0; i = toSync.nextSetBit(i + 1)) {
+          fs[i].getFD().sync();
+        }
+        if (dir) {
+          syncDirectory();
+        }
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      }
+      return toSync.cardinality();
+    }
+  }
+
+  /**
+   * Starts a background thread that fsyncs written chunks one at a time every intervalMillis, so
+   * dirty data never piles up: on macOS an fsync blocks writes and reads of its file while it
+   * flushes, and many small flushes stall readers far less than one large one at a checkpoint.
+   */
+  public void startFlusher(final long intervalMillis) {
+    if (intervalMillis <= 0 || flusher != null) {
+      return;
+    }
+    final Thread t =
+        new Thread(
+            () -> {
+              while (flusher == Thread.currentThread()) {
+                try {
+                  Thread.sleep(intervalMillis);
+                  flushOneByOne();
+                } catch (final InterruptedException e) {
+                  return;
+                } catch (final RuntimeException e) {
+                  System.err.println("pagestore: background flush failed: " + e);
+                }
+              }
+            },
+            "pagestore-flusher");
+    t.setDaemon(true);
+    flusher = t;
+    t.start();
+  }
+
+  private void flushOneByOne() {
+    while (true) {
+      synchronized (syncLock) {
+        final int chunk;
+        synchronized (dirty) {
+          chunk = dirty.nextSetBit(0);
+          if (chunk < 0) {
+            return;
+          }
+          dirty.clear(chunk);
+        }
+        try {
+          files[chunk].getFD().sync();
+        } catch (final IOException e) {
+          // put it back for the checkpoint to retry
+          synchronized (dirty) {
+            dirty.set(chunk);
+          }
+          throw new UncheckedIOException(e);
+        }
+      }
+    }
+  }
+
+  private void syncDirectory() {
+    try (FileChannel d = FileChannel.open(base.toAbsolutePath().getParent(), StandardOpenOption.READ)) {
+      d.force(true);
+    } catch (final IOException e) {
+      // not supported everywhere; the chunk files themselves are synced
+    }
+  }
+
+  @Override
+  public synchronized void close() {
+    final Thread ft = flusher;
+    flusher = null;
+    if (ft != null) {
+      ft.interrupt();
+      try {
+        ft.join();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+    chunks = new MemorySegment[0];
+    arena.close();
+    try {
+      for (final RandomAccessFile raf : files) {
+        raf.close();
+      }
+      for (final int fd : fds) {
+        final int rc = (int) CLOSE.invokeExact(fd);
+      }
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    } catch (final Throwable t) {
+      throw new IllegalStateException(t);
+    }
+    files = new RandomAccessFile[0];
+    fds = new int[0];
+  }
+}

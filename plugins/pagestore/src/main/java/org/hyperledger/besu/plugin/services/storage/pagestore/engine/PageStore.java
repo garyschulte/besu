@@ -1,0 +1,1059 @@
+/*
+ * Copyright contributors to Besu.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.hyperledger.besu.plugin.services.storage.pagestore.engine;
+
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.BYTE;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.INT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LONG;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.SHORT;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.foreign.MemorySegment;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
+import java.util.zip.CRC32C;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * A set of named copy-on-write B+trees in one page file, committed atomically together.
+ *
+ * <p>Durability: each commit is appended to a logical WAL (fsync optional) and applied to the trees
+ * in the mapping. A checkpoint makes the pages durable (msync) and then writes one of two alternating
+ * meta pages, after which older WAL files go. On open the newest valid meta page is loaded and the
+ * WAL replayed on top of it.
+ */
+public final class PageStore implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger(PageStore.class);
+
+  private static final long MAGIC = 0x5453_4750_5553_4542L; // "BESUPGST"
+  private static final int FORMAT = 2; // 2: a flags byte per tree
+  private static final String DATA_FILE = "data.pages";
+
+  /** Store settings. */
+  public record Config(
+      int pageSize, boolean fsyncWal, long checkpointBytes, long checkpointMillis) {
+    public static Config defaults() {
+      return new Config(8192, false, 256L << 20, 30_000);
+    }
+  }
+
+  /** The roots of every tree at one version. */
+  public static final class Roots implements ReaderRegistry.Versioned {
+    final long version;
+    final long[] roots;
+
+    Roots(final long version, final long[] roots) {
+      this.version = version;
+      this.roots = roots;
+    }
+
+    @Override
+    public long version() {
+      return version;
+    }
+
+    public long root(final int tree) {
+      return roots[tree];
+    }
+  }
+
+  private final Path dir;
+  private final Config config;
+  private final PageFile file;
+  private final BTree btree;
+  private final ReaderRegistry readers = new ReaderRegistry();
+  private final ReentrantLock writeLock = new ReentrantLock();
+  private final Wal wal;
+  private final FreeSpace free;
+  private final List<byte[]> treeIds;
+  // per tree: values carry a ValueCodec header, compressed when worth it
+  private boolean[] encoded;
+  private final Supplier<Roots> currentSupplier = () -> this.current;
+  private final AtomicBoolean closed = new AtomicBoolean();
+
+  private volatile Roots current;
+  // pages of the commit being applied, written to the file before it is published (write lock)
+  private final Staging staging;
+  // batches waiting to be committed; the committer holding the write lock applies them together
+  private final java.util.concurrent.ConcurrentLinkedQueue<Waiter> commitQueue =
+      new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+  private static final class Waiter {
+    final Batch batch;
+    boolean done;
+    RuntimeException error;
+
+    Waiter(final Batch batch) {
+      this.batch = batch;
+    }
+  }
+  private long checkpointSeq;
+  // checkpoints captured in this process: the epoch of frees. Guarded by the free lock.
+  private long captured;
+  // checkpoints made durable in this process. Guarded by the free lock.
+  private long completed;
+  private long lastFreelistPid;
+  private int lastFreelistPages;
+  private long metaWalSeq; // WAL sequence of the newest durable meta
+  private long olderMetaWalSeq; // WAL sequence of the meta before it
+  private final java.util.concurrent.ExecutorService checkpointer =
+      java.util.concurrent.Executors.newSingleThreadExecutor(
+          r -> {
+            final Thread t = new Thread(r, "pagestore-checkpoint");
+            t.setDaemon(true);
+            return t;
+          });
+  private java.util.concurrent.Future<?> inflight;
+  private long pagesSinceCheckpoint;
+  private long lastCheckpointNanos = System.nanoTime();
+
+  private PageStore(
+      final Path dir,
+      final Config config,
+      final List<byte[]> wantedTrees,
+      final List<byte[]> compressedTrees) {
+    this.dir = dir;
+    this.config = config;
+    try {
+      Files.createDirectories(dir);
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    this.file = new PageFile(dir.resolve(DATA_FILE), config.pageSize());
+    this.btree = new BTree(file);
+    file.startFlusher(Long.getLong("pagestore.flushMillis", 0));
+    this.staging = new Staging(file);
+    this.wal = new Wal(dir, config.fsyncWal());
+
+    final Meta meta = readMeta();
+    final long[] roots;
+    if (meta == null) {
+      treeIds = new ArrayList<>();
+      encoded = new boolean[0];
+      roots = new long[0];
+      free = new FreeSpace(file, 2);
+      checkpointSeq = 0;
+      metaWalSeq = 1;
+      olderMetaWalSeq = 1;
+      current = new Roots(0, roots);
+    } else {
+      if (meta.pageSize != config.pageSize()) {
+        throw new IllegalStateException(
+            "database page size " + meta.pageSize + " differs from configured " + config.pageSize());
+      }
+      treeIds = new ArrayList<>(meta.treeIds);
+      encoded = meta.encoded.clone();
+      free = new FreeSpace(file, meta.nextPid);
+      loadFreelist(meta);
+      checkpointSeq = meta.checkpointSeq;
+      lastFreelistPid = meta.freelistPid;
+      lastFreelistPages = meta.freelistPages;
+      metaWalSeq = meta.walSeq;
+      olderMetaWalSeq = meta.walSeq;
+      current = new Roots(meta.version, meta.roots);
+    }
+    // add the trees asked for that do not exist yet
+    long[] r = current.roots;
+    for (final byte[] id : wantedTrees) {
+      if (indexOf(id) < 0) {
+        treeIds.add(id);
+        r = Arrays.copyOf(r, r.length + 1);
+        // a tree's encoding is fixed when it is created, whatever later opens ask for
+        encoded = Arrays.copyOf(encoded, encoded.length + 1);
+        encoded[encoded.length - 1] =
+            compressedTrees.stream().anyMatch(c -> Arrays.equals(c, id));
+      }
+    }
+    current = new Roots(current.version, r);
+    wal.open(Math.max(metaWalSeq, lastWalSeq() + 1));
+    replay();
+    checkpointSync();
+  }
+
+  public static PageStore open(final Path dir, final Config config, final List<byte[]> trees) {
+    return new PageStore(dir, config, trees, List.of());
+  }
+
+  /** Opens the store; values of new trees listed in compressedTrees are compressed. */
+  public static PageStore open(
+      final Path dir,
+      final Config config,
+      final List<byte[]> trees,
+      final List<byte[]> compressedTrees) {
+    return new PageStore(dir, config, trees, compressedTrees);
+  }
+
+  public boolean isCompressed(final int tree) {
+    return encoded[tree];
+  }
+
+  private byte[] decode(final int tree, final byte[] stored) {
+    return encoded[tree] ? ValueCodec.decode(stored) : stored;
+  }
+
+  public int indexOf(final byte[] treeId) {
+    for (int i = 0; i < treeIds.size(); i++) {
+      if (Arrays.equals(treeIds.get(i), treeId)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  public int treeCount() {
+    return treeIds.size();
+  }
+
+  public BTree btree() {
+    return btree;
+  }
+
+  public ReaderRegistry readers() {
+    return readers;
+  }
+
+  public Config config() {
+    return config;
+  }
+
+  public boolean isClosed() {
+    return closed.get();
+  }
+
+  // =====================================================================================
+  // reads
+  // =====================================================================================
+
+  public byte[] get(final int tree, final byte[] key) {
+    final Roots r = readers.enterShort(currentSupplier);
+    try {
+      return decode(tree, btree.get(r.roots[tree], key));
+    } finally {
+      readers.exitShort(r);
+    }
+  }
+
+  public boolean contains(final int tree, final byte[] key) {
+    final Roots r = readers.enterShort(currentSupplier);
+    try {
+      return btree.contains(r.roots[tree], key);
+    } finally {
+      readers.exitShort(r);
+    }
+  }
+
+  public byte[][] multiGet(final int tree, final List<byte[]> keys) {
+    final byte[][] out = new byte[keys.size()][];
+    final Roots r = readers.enterShort(currentSupplier);
+    try {
+      final long root = r.roots[tree];
+      for (int i = 0; i < out.length; i++) {
+        out[i] = decode(tree, btree.get(root, keys.get(i)));
+      }
+    } finally {
+      readers.exitShort(r);
+    }
+    return out;
+  }
+
+  /** A pinned, consistent view of every tree. Close it to let its pages be reused. */
+  public View view() {
+    return new View(readers.pinLatest(currentSupplier));
+  }
+
+  /** A consistent view of the store at one version. */
+  public final class View implements AutoCloseable {
+    private final Roots roots;
+    private final AtomicBoolean released = new AtomicBoolean();
+
+    private View(final Roots roots) {
+      this.roots = roots;
+    }
+
+    public long version() {
+      return roots.version;
+    }
+
+    public byte[] get(final int tree, final byte[] key) {
+      return decode(tree, btree.get(roots.roots[tree], key));
+    }
+
+    public boolean contains(final int tree, final byte[] key) {
+      return btree.contains(roots.roots[tree], key);
+    }
+
+    public Cursor cursor(final int tree) {
+      return new Cursor(btree, roots.roots[tree], encoded[tree]);
+    }
+
+    @Override
+    public void close() {
+      if (released.compareAndSet(false, true)) {
+        readers.unpin(roots.version);
+      }
+    }
+  }
+
+  // =====================================================================================
+  // writes
+  // =====================================================================================
+
+  private final class VersionAlloc implements BTree.Alloc {
+    private final long version;
+    private final Staging stage;
+
+    VersionAlloc(final long version) {
+      this(version, staging);
+    }
+
+    VersionAlloc(final long version, final Staging stage) {
+      this.version = version;
+      this.stage = stage;
+    }
+
+    @Override
+    public MemorySegment stage(final long pid, final int pages) {
+      return stage.stage(pid, pages);
+    }
+
+    @Override
+    public MemorySegment staged(final long pid) {
+      return stage.staged(pid);
+    }
+
+    @Override
+    public long allocate(final int pages) {
+      synchronized (free) {
+        pagesSinceCheckpoint += pages;
+        return free.allocate(pages);
+      }
+    }
+
+    @Override
+    public void free(final long pid, final int pages) {
+      synchronized (free) {
+        free.free(pid, pages, captured, version);
+      }
+    }
+  }
+
+  /**
+   * Commits the batch atomically. Batches committed concurrently are applied together, as one
+   * version: the committer that gets the write lock applies every batch queued by then.
+   */
+  public void commit(final Batch batch) {
+    if (batch.isEmpty()) {
+      return;
+    }
+    throwIfClosed();
+    // compress on the committing thread, outside the write lock
+    batch.encode(encoded);
+    final Waiter w = new Waiter(batch);
+    commitQueue.add(w);
+    writeLock.lock();
+    try {
+      if (!w.done) {
+        commitQueued();
+      }
+    } finally {
+      writeLock.unlock();
+    }
+    if (w.error != null) {
+      throw w.error;
+    }
+  }
+
+  /** Commits the batch only if no other commit is in progress. */
+  public boolean tryCommit(final Batch batch) {
+    if (batch.isEmpty()) {
+      return true;
+    }
+    if (!writeLock.tryLock()) {
+      return false;
+    }
+    batch.encode(encoded);
+    final Waiter w = new Waiter(batch);
+    try {
+      commitQueue.add(w);
+      commitQueued();
+    } finally {
+      writeLock.unlock();
+    }
+    if (w.error != null) {
+      throw w.error;
+    }
+    return true;
+  }
+
+  /** Applies every queued batch as one commit. Under the write lock. */
+  private void commitQueued() {
+    final List<Waiter> group = new ArrayList<>();
+    Waiter next;
+    while ((next = commitQueue.poll()) != null) {
+      group.add(next);
+    }
+    if (group.isEmpty()) {
+      return;
+    }
+    try {
+      final Batch merged;
+      if (group.size() == 1) {
+        merged = group.get(0).batch;
+      } else {
+        merged = new Batch(treeIds.size());
+        for (final Waiter g : group) {
+          merged.addAll(g.batch);
+        }
+      }
+      applyBatch(merged);
+    } catch (final RuntimeException e) {
+      for (final Waiter g : group) {
+        g.error = e;
+      }
+    } finally {
+      for (final Waiter g : group) {
+        g.done = true;
+      }
+    }
+  }
+
+  private void applyBatch(final Batch batch) {
+    final int n = batch.trees();
+    int used = 0;
+    final int[] trees = new int[n];
+    final BTree.Ops[] ops = new BTree.Ops[n];
+    for (int t = 0; t < n; t++) {
+      final BTree.Ops o = batch.sorted(t);
+      if (o != null) {
+        trees[used] = t;
+        ops[used] = o;
+        used++;
+      }
+    }
+    final int[] usedTrees = Arrays.copyOf(trees, used);
+    final BTree.Ops[] usedOps = Arrays.copyOf(ops, used);
+    final long version = current.version + 1;
+    wal.append(version, usedTrees, usedOps);
+    applyAndPublish(version, usedTrees, usedOps);
+    maybeCheckpoint();
+  }
+
+  private void applyAndPublish(final long version, final int[] trees, final BTree.Ops[] ops) {
+    promote();
+    final long[] roots = current.roots.clone();
+    final VersionAlloc alloc = new VersionAlloc(version);
+    try {
+      for (int i = 0; i < trees.length; i++) {
+        roots[trees[i]] = btree.apply(roots[trees[i]], ops[i], alloc);
+      }
+      staging.flush();
+    } catch (final RuntimeException e) {
+      // nothing was published: the new pages are unreachable, reclaimed with the next restart
+      staging.flush();
+      throw e;
+    }
+    current = new Roots(version, roots);
+  }
+
+  private void promote() {
+    synchronized (free) {
+      free.promote(completed, readers.minVersion());
+    }
+  }
+
+  /** Empties a tree. Durable when it returns. */
+  public void clear(final int tree) {
+    throwIfClosed();
+    final java.util.concurrent.Future<?> durable;
+    writeLock.lock();
+    try {
+      final Roots r = current;
+      final long version = r.version + 1;
+      btree.freeTree(r.roots[tree], new VersionAlloc(version));
+      final long[] roots = r.roots.clone();
+      roots[tree] = 0;
+      current = new Roots(version, roots);
+      durable = captureCheckpoint();
+    } finally {
+      writeLock.unlock();
+    }
+    awaitUninterruptibly(durable);
+  }
+
+  /** Loads sorted entries into a tree, merged with what it holds, then made durable. */
+  public final class BulkWriter implements AutoCloseable {
+    private final int tree;
+    private final BTree.Builder builder;
+    private final List<long[]> allocated = new ArrayList<>();
+    private final Staging bulkStaging = new Staging(file);
+    private boolean done;
+
+    private BulkWriter(final int tree) {
+      this.tree = tree;
+      this.builder =
+          btree.builder(
+              new BTree.Alloc() {
+                @Override
+                public long allocate(final int pages) {
+                  synchronized (free) {
+                    final long pid = free.allocate(pages);
+                    allocated.add(new long[] {pid, pages});
+                    return pid;
+                  }
+                }
+
+                @Override
+                public void free(final long pid, final int pages) {
+                  synchronized (free) {
+                    free.free(pid, pages, captured, 0);
+                  }
+                }
+
+                @Override
+                public MemorySegment stage(final long pid, final int pages) {
+                  // the built pages go out as they fill up, not all at the end
+                  if (bulkStaging.stagedPages() > 8192) {
+                    bulkStaging.flush();
+                  }
+                  return bulkStaging.stage(pid, pages);
+                }
+
+                @Override
+                public MemorySegment staged(final long pid) {
+                  return bulkStaging.staged(pid);
+                }
+              });
+    }
+
+    public void put(final byte[] key, final byte[] value) {
+      builder.add(key, encoded[tree] ? ValueCodec.encode(value) : value);
+    }
+
+    public void commit() {
+      if (done) {
+        return;
+      }
+      done = true;
+      final long built = builder.finish();
+      bulkStaging.flush();
+      final java.util.concurrent.Future<?> durable;
+      writeLock.lock();
+      try {
+        final Roots r = current;
+        final long version = r.version + 1;
+        final long[] roots = r.roots.clone();
+        if (roots[tree] == 0) {
+          roots[tree] = built;
+          current = new Roots(version, roots);
+        } else if (built != 0) {
+          // merge the built tree into the existing one in chunks, publish once
+          final VersionAlloc alloc = new VersionAlloc(version);
+          final Cursor c = new Cursor(btree, built).first();
+          long root = roots[tree];
+          final int chunk = 65536;
+          final byte[][] keys = new byte[chunk][];
+          final byte[][] vals = new byte[chunk][];
+          while (c.isValid()) {
+            int n = 0;
+            while (c.isValid() && n < chunk) {
+              keys[n] = c.key();
+              vals[n] = c.value();
+              n++;
+              c.next();
+            }
+            root = btree.apply(root, new BTree.Ops(keys, vals, n), alloc);
+            // the next chunk reads the pages this one wrote: they must be in the file first.
+            // They stay unreachable from the published root until the merge is published.
+            staging.flush();
+          }
+          btree.freeTree(built, alloc);
+          staging.flush();
+          roots[tree] = root;
+          current = new Roots(version, roots);
+        }
+        durable = captureCheckpoint();
+      } finally {
+        writeLock.unlock();
+      }
+      // made durable without holding up the other commits meanwhile
+      awaitUninterruptibly(durable);
+    }
+
+    public void rollback() {
+      if (done) {
+        return;
+      }
+      done = true;
+      synchronized (free) {
+        for (final long[] a : allocated) {
+          free.free(a[0], (int) a[1], captured, 0);
+        }
+      }
+    }
+
+    @Override
+    public void close() {
+      rollback();
+    }
+  }
+
+  public BulkWriter bulkWriter(final int tree) {
+    throwIfClosed();
+    return new BulkWriter(tree);
+  }
+
+  // =====================================================================================
+  // checkpoints and recovery
+  // =====================================================================================
+
+  private void maybeCheckpoint() {
+    final long bytes = pagesSinceCheckpoint * (long) config.pageSize();
+    if (bytes >= config.checkpointBytes()
+        || wal.bytesSinceRoll() >= config.checkpointBytes()
+        || System.nanoTime() - lastCheckpointNanos
+            >= TimeUnit.MILLISECONDS.toNanos(config.checkpointMillis())) {
+      if (inflight == null || inflight.isDone()) {
+        startCheckpoint();
+      }
+    }
+  }
+
+  /** Makes everything committed so far durable, and waits for it. */
+  public void checkpointSync() {
+    writeLock.lock();
+    try {
+      awaitInflight();
+      startCheckpoint();
+      awaitInflight();
+    } finally {
+      writeLock.unlock();
+    }
+  }
+
+  /**
+   * Captures a checkpoint of everything published so far and returns the background work that
+   * makes it durable. Under the write lock.
+   */
+  private java.util.concurrent.Future<?> captureCheckpoint() {
+    awaitInflight();
+    startCheckpoint();
+    return inflight;
+  }
+
+  private static void awaitUninterruptibly(final java.util.concurrent.Future<?> f) {
+    boolean interrupted = false;
+    try {
+      while (true) {
+        try {
+          f.get();
+          return;
+        } catch (final InterruptedException e) {
+          interrupted = true;
+        } catch (final java.util.concurrent.ExecutionException e) {
+          throw new IllegalStateException("checkpoint failed", e.getCause());
+        }
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  private void awaitInflight() {
+    if (inflight != null) {
+      // an interrupted caller still waits: the checkpoint it asked for must be durable
+      boolean interrupted = false;
+      try {
+        while (true) {
+          try {
+            inflight.get();
+            break;
+          } catch (final InterruptedException e) {
+            interrupted = true;
+          } catch (final java.util.concurrent.ExecutionException e) {
+            throw new IllegalStateException("checkpoint failed", e.getCause());
+          }
+        }
+      } finally {
+        if (interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      inflight = null;
+    }
+  }
+
+  /**
+   * Captures a checkpoint at the current version, under the write lock, and makes it durable in the
+   * background: the pages written so far are forced, then the meta page is written.
+   */
+  private void startCheckpoint() {
+    final Roots r = current;
+    final long walSeq = wal.seq() + 1;
+    final long flPid;
+    final int flPages;
+    final long[] words;
+    final long nextPid;
+    final long seq;
+    synchronized (free) {
+      if (lastFreelistPid != 0) {
+        free.free(lastFreelistPid, lastFreelistPages, captured, 0);
+      }
+      words = free.snapshotAllFree();
+      final long bytes = (long) words.length * 8;
+      flPages = (int) ((bytes + config.pageSize() - 1) / config.pageSize());
+      // fresh pages: not among the free pages they describe
+      flPid = flPages == 0 ? 0 : free.allocateFresh(flPages);
+      nextPid = free.nextPid();
+      captured++;
+      free.captured();
+      seq = checkpointSeq + captured;
+    }
+    writeLongs(flPid, words);
+    lastFreelistPid = flPid;
+    lastFreelistPages = flPages;
+    wal.open(walSeq);
+    final long pages = pagesSinceCheckpoint;
+    pagesSinceCheckpoint = 0;
+    lastCheckpointNanos = System.nanoTime();
+    inflight =
+        checkpointer.submit(
+            () -> {
+              final long t0 = System.nanoTime();
+              final int chunks = file.sync();
+              final long t1 = System.nanoTime();
+              writeMeta(seq, r, nextPid, flPid, flPages, words.length, walSeq);
+              LOG.info(
+                  "checkpoint {}: {} pages in {} chunk files, fsync {} ms, meta {} ms",
+                  seq,
+                  pages,
+                  chunks,
+                  (t1 - t0) / 1_000_000,
+                  (System.nanoTime() - t1) / 1_000_000);
+              synchronized (free) {
+                completed++;
+              }
+              // the older meta page still refers to its WAL files
+              wal.deleteBefore(olderMetaWalSeq);
+              olderMetaWalSeq = metaWalSeq;
+              metaWalSeq = walSeq;
+            });
+  }
+
+  private void writeLongs(final long pid, final long[] values) {
+    if (values.length == 0) {
+      return;
+    }
+    final byte[] bytes = new byte[values.length * 8];
+    MemorySegment.copy(values, 0, MemorySegment.ofArray(bytes), LONG, 0, values.length);
+    file.write(pid, bytes, 0, bytes.length);
+  }
+
+  private void writeMeta(
+      final long seq,
+      final Roots r,
+      final long nextPid,
+      final long flPid,
+      final int flPages,
+      final int flWords,
+      final long walSeq) {
+    final long pid = seq & 1;
+    final byte[] page = new byte[config.pageSize()];
+    final MemorySegment s = MemorySegment.ofArray(page);
+    final long p = 0;
+    final int ps = config.pageSize();
+    s.set(LONG, p, MAGIC);
+    s.set(INT, p + 8, FORMAT);
+    s.set(INT, p + 12, ps);
+    s.set(LONG, p + 16, seq);
+    s.set(LONG, p + 24, r.version);
+    s.set(LONG, p + 32, nextPid);
+    s.set(LONG, p + 40, flPid);
+    s.set(INT, p + 48, flPages);
+    s.set(INT, p + 52, flWords);
+    s.set(LONG, p + 56, walSeq);
+    s.set(INT, p + 64, treeIds.size());
+    long at = p + 68;
+    for (int i = 0; i < treeIds.size(); i++) {
+      final byte[] id = treeIds.get(i);
+      s.set(SHORT, at, (short) id.length);
+      MemorySegment.copy(id, 0, s, BYTE, at + 2, id.length);
+      s.set(LONG, at + 2 + id.length, r.roots[i]);
+      s.set(BYTE, at + 10 + id.length, (byte) (encoded[i] ? 1 : 0));
+      at += 11 + id.length;
+    }
+    if (at > p + ps - 4) {
+      throw new IllegalStateException("too many trees for the meta page");
+    }
+    final CRC32C crc = new CRC32C();
+    crc.update(s.asSlice(p, ps - 4).asByteBuffer());
+    s.set(INT, p + ps - 4, (int) crc.getValue());
+    file.write(pid, page, 0, ps);
+    file.sync();
+  }
+
+  private record Meta(
+      int pageSize,
+      long checkpointSeq,
+      long version,
+      long nextPid,
+      long freelistPid,
+      int freelistPages,
+      int freelistEntries,
+      long walSeq,
+      List<byte[]> treeIds,
+      long[] roots,
+      boolean[] encoded) {}
+
+  private Meta readMeta() {
+    if (file.fileSize() < 2L * config.pageSize()) {
+      return null;
+    }
+    file.ensureMapped(2);
+    Meta best = null;
+    for (long pid = 0; pid < 2; pid++) {
+      final Meta m = parseMeta(pid);
+      if (m != null && (best == null || m.checkpointSeq > best.checkpointSeq)) {
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  private Meta parseMeta(final long pid) {
+    final MemorySegment s = file.segment(pid);
+    final long p = file.offset(pid);
+    // the page size the file was written with is in the page itself
+    if (s.get(LONG, p) != MAGIC) {
+      return null;
+    }
+    final int ps = s.get(INT, p + 12);
+    if (ps != config.pageSize()) {
+      return new Meta(ps, 0, 0, 0, 0, 0, 0, 0, List.of(), new long[0], new boolean[0]);
+    }
+    final CRC32C crc = new CRC32C();
+    crc.update(s.asSlice(p, ps - 4).asByteBuffer());
+    if ((int) crc.getValue() != s.get(INT, p + ps - 4)) {
+      LOG.warn("meta page {} has a bad checksum", pid);
+      return null;
+    }
+    final int format = s.get(INT, p + 8);
+    if (format > FORMAT) {
+      // an older engine must not open, and then checkpoint over, a newer layout
+      throw new IllegalStateException(
+          "page store format " + format + " is newer than this engine supports (" + FORMAT + ")");
+    }
+    final int trees = s.get(INT, p + 64);
+    final List<byte[]> ids = new ArrayList<>(trees);
+    final long[] roots = new long[trees];
+    final boolean[] enc = new boolean[trees];
+    long at = p + 68;
+    for (int i = 0; i < trees; i++) {
+      final int len = s.get(SHORT, at) & 0xFFFF;
+      ids.add(Pages.copyBytes(s, at + 2, len));
+      roots[i] = s.get(LONG, at + 2 + len);
+      if (format >= 2) {
+        enc[i] = s.get(BYTE, at + 10 + len) != 0;
+        at += 11 + len;
+      } else {
+        at += 10 + len;
+      }
+    }
+    return new Meta(
+        ps,
+        s.get(LONG, p + 16),
+        s.get(LONG, p + 24),
+        s.get(LONG, p + 32),
+        s.get(LONG, p + 40),
+        s.get(INT, p + 48),
+        s.get(INT, p + 52),
+        s.get(LONG, p + 56),
+        ids,
+        roots,
+        enc);
+  }
+
+  private void loadFreelist(final Meta meta) {
+    final int perPage = config.pageSize() / 8;
+    final long[] words = new long[meta.freelistEntries];
+    for (int i = 0; i < words.length; i += perPage) {
+      final long p = meta.freelistPid + i / perPage;
+      final int n = Math.min(perPage, words.length - i);
+      MemorySegment.copy(file.segment(p), LONG, file.offset(p), words, i, n);
+    }
+    free.loadReusable(words);
+  }
+
+  private long lastWalSeq() {
+    final List<Long> seqs = Wal.existing(dir);
+    return seqs.isEmpty() ? 0 : seqs.get(seqs.size() - 1);
+  }
+
+  private void replay() {
+    final long[] replayed = {0};
+    for (final long seq : Wal.existing(dir)) {
+      if (seq < metaWalSeq || seq == wal.seq()) {
+        continue;
+      }
+      Wal.read(
+          Wal.file(dir, seq),
+          rec -> {
+            if (rec.version() <= current.version) {
+              return;
+            }
+            final Batch b = new Batch(treeIds.size());
+            for (int i = 0; i < rec.keys().length; i++) {
+              if (rec.vals()[i] == null) {
+                b.delete(rec.trees()[i], rec.keys()[i]);
+              } else {
+                b.put(rec.trees()[i], rec.keys()[i], rec.vals()[i]);
+              }
+            }
+            final int n = b.trees();
+            final List<Integer> ts = new ArrayList<>();
+            final List<BTree.Ops> os = new ArrayList<>();
+            for (int t = 0; t < n; t++) {
+              final BTree.Ops o = b.sorted(t);
+              if (o != null) {
+                ts.add(t);
+                os.add(o);
+              }
+            }
+            applyAndPublish(
+                rec.version(),
+                ts.stream().mapToInt(Integer::intValue).toArray(),
+                os.toArray(new BTree.Ops[0]));
+            replayed[0]++;
+          });
+    }
+    if (replayed[0] > 0) {
+      LOG.info("Replayed {} commits from the write-ahead log", replayed[0]);
+    }
+  }
+
+  // =====================================================================================
+
+  /** Statistics for monitoring and benchmarks. */
+  public String stats() {
+    synchronized (free) {
+      return String.format(
+          "version=%d pages=%d (%.1f MiB) reusable=%d pending=%d checkpoints=%d",
+          current.version,
+          free.nextPid(),
+          free.nextPid() * (double) config.pageSize() / (1 << 20),
+          free.reusablePages(),
+          free.pendingPages(),
+          completed);
+    }
+  }
+
+  /** Walks every tree: page counts and fill per tree, then the free pages. Slow on big stores. */
+  public String analyze() {
+    final StringBuilder sb = new StringBuilder();
+    try (View v = view()) {
+      for (int t = 0; t < treeIds.size(); t++) {
+        final BTree.TreeStats st = btree.analyze(v.roots.roots[t]);
+        if (st.entries > 0) {
+          sb.append(String.format("  tree %-28s %s%s%n", treeName(treeIds.get(t)), st, encoded[t] ? " [lz4]" : ""));
+        }
+      }
+    }
+    sb.append("  ").append(stats());
+    return sb.toString();
+  }
+
+  private static String treeName(final byte[] id) {
+    for (final byte b : id) {
+      if (b < 32 || b > 126) {
+        return java.util.HexFormat.of().formatHex(id);
+      }
+    }
+    return new String(id, java.nio.charset.StandardCharsets.US_ASCII);
+  }
+
+  /** Pages in use or free up to the end of the file. */
+  public long pageCount() {
+    synchronized (free) {
+      return free.nextPid();
+    }
+  }
+
+  public long reusablePageCount() {
+    synchronized (free) {
+      return free.reusablePages();
+    }
+  }
+
+  /** Freed pages waiting for checkpoints or readers before they may be reused. */
+  public long pendingPageCount() {
+    synchronized (free) {
+      return free.pendingPages();
+    }
+  }
+
+  public long completedCheckpoints() {
+    synchronized (free) {
+      return completed;
+    }
+  }
+
+  /** Bytes of all write-ahead log files on disk. */
+  public long walBytes() {
+    long total = 0;
+    for (final long seq : Wal.existing(dir)) {
+      total += Wal.file(dir, seq).toFile().length();
+    }
+    return total;
+  }
+
+  public long fileBytes() {
+    synchronized (free) {
+      return free.nextPid() * (long) config.pageSize();
+    }
+  }
+
+  private void throwIfClosed() {
+    if (closed.get()) {
+      throw new IllegalStateException("store is closed");
+    }
+  }
+
+  @Override
+  public void close() {
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
+    writeLock.lock();
+    try {
+      checkpointSync();
+      checkpointer.shutdown();
+      wal.close();
+      file.close();
+    } finally {
+      writeLock.unlock();
+    }
+  }
+}

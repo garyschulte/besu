@@ -1,0 +1,1214 @@
+/*
+ * Copyright contributors to Besu.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.hyperledger.besu.plugin.services.storage.pagestore.engine;
+
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.BRANCH;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.BRANCH_SLOT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.BYTE;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.HDR;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.INT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LEAF;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LEAF_SLOT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LONG;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LEN_MASK;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.OVERFLOW_BIT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.TAIL_BIT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.SHORT;
+
+import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Copy-on-write B+tree over a {@link PageFile}. Reads take a root page id and never lock. Writes
+ * ({@link #apply}) merge a sorted batch into a tree and return the new root, writing every changed
+ * page anew and handing the replaced ones to the {@link Alloc}.
+ */
+public final class BTree {
+
+  /** Page allocation used by writers. */
+  public interface Alloc {
+    long allocate(int pages);
+
+    void free(long pid, int pages);
+
+    /** The buffer to build pages [pid, pid + pages) in; written to the file before publishing. */
+    MemorySegment stage(long pid, int pages);
+
+    /** A page built in this write and not written to the file yet, or null. */
+    MemorySegment staged(long pid);
+  }
+
+  /** A sorted, de-duplicated batch for one tree. A null value deletes the key. */
+  public record Ops(byte[][] keys, byte[][] vals, int size) {}
+
+  /** A subtree produced by a write, with the smallest key it may hold (null: inherited). */
+  record Node(byte[] sep, long pid) {}
+
+  private static final List<Node> EMPTY = List.of();
+
+  private final PageFile file;
+  private final int pageSize;
+  private final int pageShift;
+  private final int maxInline;
+
+  public BTree(final PageFile file) {
+    this.file = file;
+    this.pageSize = file.pageSize();
+    this.pageShift = file.pageShift();
+    // values up to about half a page live in the leaves, packed with their neighbours; only larger
+    // ones get pages of their own (rounded up to whole pages). A leaf still holds at least two
+    // entries with the longest keys.
+    this.maxInline = Integer.getInteger("pagestore.maxInline", (pageSize - Pages.HDR) / 2 - 64);
+    final int ps = pageSize;
+    this.leafBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
+  }
+
+  public PageFile file() {
+    return file;
+  }
+
+  // =====================================================================================
+  // reads
+  // =====================================================================================
+
+  // -------------------------------------------------------------------------------------
+  // Point reads descend the branch levels through the mapping (branch pages are few and hot)
+  // and read the leaf with pread into a per-thread buffer: a leaf is usually cold, and a cold
+  // read through pread costs a fraction of a page fault through the mapping on macOS.
+  // All leaves of a tree are at the same depth; the height is cached per root.
+  // -------------------------------------------------------------------------------------
+
+  private static final boolean PREAD_LEAVES =
+      !"false".equals(System.getProperty("pagestore.preadLeaves"));
+  private final long[] heights = new long[256]; // root << 8 | height, racy but self-checking
+  private final ThreadLocal<MemorySegment> leafBuf;
+
+  private int height(final long root) {
+    final int slot = (int) (root ^ (root >>> 17)) & 255;
+    final long e = heights[slot];
+    if (e >>> 8 == root) {
+      return (int) (e & 0xFF);
+    }
+    int h = 1;
+    long pid = root;
+    while (true) {
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      if (s.get(BYTE, p) != BRANCH) {
+        break;
+      }
+      pid = Pages.branchChild(s, p, -1);
+      h++;
+    }
+    heights[slot] = root << 8 | h;
+    return h;
+  }
+
+  /** The leaf page pid, read with pread into this thread's buffer (offset 0), or null if it is
+   * not a leaf after all. */
+  private MemorySegment readLeaf(final long pid) {
+    final MemorySegment b = leafBuf.get();
+    file.read(pid, b, pageSize);
+    return b.get(BYTE, 0) == BRANCH ? null : b;
+  }
+
+  public byte[] get(final long root, final byte[] key) {
+    if (root == 0) {
+      return null;
+    }
+    final int h = Pages.head(key);
+    long pid = root;
+    final PageFile f = file;
+    int depth = PREAD_LEAVES ? height(root) : Integer.MAX_VALUE;
+    while (true) {
+      if (depth == 1) {
+        final MemorySegment b = readLeaf(pid);
+        if (b != null) {
+          final int i = Pages.leafSearch(b, 0, key);
+          return i < 0 ? null : readValue(b, 0, i);
+        }
+        depth = Integer.MAX_VALUE; // the height was off: descend through the mapping
+      }
+      final MemorySegment s = f.segment(pid);
+      final long p = f.offset(pid);
+      if (s.get(BYTE, p) == BRANCH) {
+        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key, h));
+        depth--;
+        continue;
+      }
+      final int i = Pages.leafSearch(s, p, key);
+      return i < 0 ? null : readValue(s, p, i);
+    }
+  }
+
+  public boolean contains(final long root, final byte[] key) {
+    if (root == 0) {
+      return false;
+    }
+    final int h = Pages.head(key);
+    long pid = root;
+    int depth = PREAD_LEAVES ? height(root) : Integer.MAX_VALUE;
+    while (true) {
+      if (depth == 1) {
+        final MemorySegment b = readLeaf(pid);
+        if (b != null) {
+          return Pages.leafSearch(b, 0, key) >= 0;
+        }
+        depth = Integer.MAX_VALUE;
+      }
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      if (s.get(BYTE, p) == BRANCH) {
+        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key, h));
+        depth--;
+        continue;
+      }
+      return Pages.leafSearch(s, p, key) >= 0;
+    }
+  }
+
+  byte[] readKey(final MemorySegment s, final long p, final int i) {
+    final long slot = Pages.leafSlot(p, i);
+    final int off = s.get(SHORT, slot) & 0xFFFF;
+    final int len = s.get(SHORT, slot + 2) & 0xFFFF;
+    final int pl = Pages.prefixLen(s, p);
+    final byte[] out = new byte[pl + len];
+    if (pl > 0) {
+      MemorySegment.copy(s, BYTE, p + Pages.prefixOff(s, p), out, 0, pl);
+    }
+    MemorySegment.copy(s, BYTE, p + off, out, pl, len);
+    return out;
+  }
+
+  byte[] readValue(final MemorySegment s, final long p, final int i) {
+    final long slot = Pages.leafSlot(p, i);
+    final int off = s.get(SHORT, slot) & 0xFFFF;
+    final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
+    final long c = p + off + klen;
+    final int info = s.get(INT, c);
+    if ((info & OVERFLOW_BIT) != 0) {
+      final byte[] out = readOverflow(s.get(LONG, c + 4), info & LEN_MASK, pagesOf(info));
+      final int tail = tailOf(info);
+      if (tail > 0) {
+        MemorySegment.copy(s, BYTE, c + 12, out, out.length - tail, tail);
+      }
+      return out;
+    }
+    return Pages.copyBytes(s, c + 4, info);
+  }
+
+  /** A value of len bytes whose first bytes are in pages overflow pages from firstPid. */
+  byte[] readOverflow(final long firstPid, final int len, final int pages) {
+    final byte[] out = new byte[len];
+    final int inPages = Math.min(len, pages << pageShift);
+    if (PREAD_LEAVES) {
+      // one pread per chunk the run lies in, instead of a fault per page
+      try (java.lang.foreign.Arena a = java.lang.foreign.Arena.ofConfined()) {
+        final MemorySegment buf = a.allocate(inPages);
+        int done = 0;
+        long pid = firstPid;
+        while (done < inPages) {
+          final long leftInChunk = file.pagesPerChunk() - (pid % file.pagesPerChunk());
+          final int n = (int) Math.min(inPages - done, leftInChunk << pageShift);
+          file.read(pid, buf.asSlice(done, n), n);
+          done += n;
+          pid += (n + pageSize - 1) >>> pageShift;
+        }
+        MemorySegment.copy(buf, BYTE, 0, out, 0, inPages);
+      }
+      return out;
+    }
+    int done = 0;
+    long pid = firstPid;
+    while (done < inPages) {
+      final int n = Math.min(pageSize, inPages - done);
+      MemorySegment.copy(file.segment(pid), BYTE, file.offset(pid), out, done, n);
+      done += n;
+      pid++;
+    }
+    return out;
+  }
+
+  // =====================================================================================
+  // writes
+  // =====================================================================================
+
+  /** Applies a sorted batch to the tree at root and returns the new root (0: empty tree). */
+  public long apply(final long root, final Ops ops, final Alloc alloc) {
+    if (ops.size() == 0) {
+      return root;
+    }
+    final Writer w = new Writer(alloc);
+    final List<Node> res =
+        root == 0 ? w.applyLeaf(0, ops, 0, ops.size()) : w.applyNode(root, ops, 0, ops.size());
+    if (res.size() == 1 && res.get(0).pid == root) {
+      return root;
+    }
+    return w.finishRoot(res);
+  }
+
+  /** Frees every page of the tree, overflow runs included. */
+  public void freeTree(final long root, final Alloc alloc) {
+    if (root == 0) {
+      return;
+    }
+    final MemorySegment s = file.segment(root);
+    final long p = file.offset(root);
+    final int cnt = Pages.count(s, p);
+    if (s.get(BYTE, p) == BRANCH) {
+      for (int i = -1; i < cnt; i++) {
+        freeTree(Pages.branchChild(s, p, i), alloc);
+      }
+    } else {
+      for (int i = 0; i < cnt; i++) {
+        final long slot = Pages.leafSlot(p, i);
+        final long c = p + (s.get(SHORT, slot) & 0xFFFF) + (s.get(SHORT, slot + 2) & 0xFFFF);
+        final int info = s.get(INT, c);
+        if ((info & OVERFLOW_BIT) != 0) {
+          alloc.free(s.get(LONG, c + 4), pagesOf(info));
+        }
+      }
+    }
+    alloc.free(root, 1);
+  }
+
+  /** Page and fill statistics of a tree, for space analysis. */
+  public static final class TreeStats {
+    public long leafPages;
+    public long branchPages;
+    public long overflowPages;
+    public long entries;
+    public long leafUsedBytes;
+    public long branchUsedBytes;
+    public long overflowValueBytes;
+    public int depth;
+
+    @Override
+    public String toString() {
+      final double leafFill = leafPages == 0 ? 0 : leafUsedBytes / (double) (leafPages * pageSizeHint);
+      final double branchFill =
+          branchPages == 0 ? 0 : branchUsedBytes / (double) (branchPages * pageSizeHint);
+      final double ovfFill =
+          overflowPages == 0 ? 0 : overflowValueBytes / (double) (overflowPages * pageSizeHint);
+      return String.format(
+          "entries=%,d depth=%d leaves=%,d (fill %.0f%%) branches=%,d (fill %.0f%%) overflow=%,d (fill %.0f%%) total=%.1f MiB",
+          entries,
+          depth,
+          leafPages,
+          leafFill * 100,
+          branchPages,
+          branchFill * 100,
+          overflowPages,
+          ovfFill * 100,
+          (leafPages + branchPages + overflowPages) * (double) pageSizeHint / (1 << 20));
+    }
+
+    int pageSizeHint;
+  }
+
+  public TreeStats analyze(final long root) {
+    final TreeStats st = new TreeStats();
+    st.pageSizeHint = pageSize;
+    if (root != 0) {
+      analyze(root, 1, st);
+    }
+    return st;
+  }
+
+  private void analyze(final long pid, final int level, final TreeStats st) {
+    final MemorySegment s = file.segment(pid);
+    final long p = file.offset(pid);
+    final int cnt = Pages.count(s, p);
+    st.depth = Math.max(st.depth, level);
+    if (s.get(BYTE, p) == BRANCH) {
+      st.branchPages++;
+      long used = HDR;
+      for (int i = 0; i < cnt; i++) {
+        used += BRANCH_SLOT + (s.get(SHORT, Pages.branchSlot(p, i) + 2) & 0xFFFF);
+      }
+      st.branchUsedBytes += used;
+      for (int i = -1; i < cnt; i++) {
+        analyze(Pages.branchChild(s, p, i), level + 1, st);
+      }
+      return;
+    }
+    st.leafPages++;
+    st.entries += cnt;
+    long used = HDR + Pages.prefixLen(s, p);
+    for (int i = 0; i < cnt; i++) {
+      final long slot = Pages.leafSlot(p, i);
+      final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
+      final long c = p + (s.get(SHORT, slot) & 0xFFFF) + klen;
+      final int info = s.get(INT, c);
+      if ((info & OVERFLOW_BIT) != 0) {
+        final int len = info & LEN_MASK;
+        st.overflowPages += pagesOf(info);
+        st.overflowValueBytes += len - tailOf(info);
+        used += LEAF_SLOT + klen + 12 + tailOf(info);
+      } else {
+        used += LEAF_SLOT + klen + 4 + info;
+      }
+    }
+    st.leafUsedBytes += used;
+  }
+
+  int overflowPages(final int len) {
+    return (len + pageSize - 1) >>> pageShift;
+  }
+
+  // ---- large values: full overflow pages, plus a tail kept in the cell when it fits ----
+
+  /** Whether a new value of len bytes keeps its last partial page in the cell. */
+  boolean tailInCell(final int len) {
+    final int tail = len & (pageSize - 1);
+    return len >= pageSize && tail > 0 && tail <= maxInline;
+  }
+
+  /** Overflow pages of a stored value, from its value info. */
+  int pagesOf(final int info) {
+    final int len = info & LEN_MASK;
+    return (info & TAIL_BIT) != 0 ? len >>> pageShift : overflowPages(len);
+  }
+
+  /** Bytes of a value's tail in its cell, from its value info. */
+  int tailOf(final int info) {
+    return (info & TAIL_BIT) != 0 ? (info & LEN_MASK) & (pageSize - 1) : 0;
+  }
+
+  /** Bytes the value takes in its cell after the value info. */
+  int cellValueBytes(final int info) {
+    return (info & OVERFLOW_BIT) != 0 ? 8 + tailOf(info) : info;
+  }
+
+  /** Bytes a new value of len bytes takes in its cell after the value info. */
+  int newCellValueBytes(final int len) {
+    if (len <= maxInline) {
+      return len;
+    }
+    return 8 + (tailInCell(len) ? len & (pageSize - 1) : 0);
+  }
+
+  /**
+   * Writes a large value to new overflow pages, its tail too unless it stays in the cell. Returns
+   * the value info.
+   */
+  int writeOverflow(final byte[] v, final Alloc alloc, final long[] pidOut) {
+    final boolean tail = tailInCell(v.length);
+    final int pages = tail ? v.length >>> pageShift : overflowPages(v.length);
+    final long pid = alloc.allocate(pages);
+    MemorySegment.copy(
+        v, 0, alloc.stage(pid, pages), BYTE, 0, tail ? pages << pageShift : v.length);
+    pidOut[0] = pid;
+    return v.length | OVERFLOW_BIT | (tail ? TAIL_BIT : 0);
+  }
+
+  static int commonPrefix(final byte[] a, final byte[] b) {
+    final int m = Arrays.mismatch(a, b);
+    return m < 0 ? a.length : m;
+  }
+
+  /** The shortest key s with prev < s <= next. */
+  static byte[] separator(final byte[] prev, final byte[] next) {
+    final int m = Arrays.mismatch(prev, next);
+    // m < next.length since prev < next
+    return Arrays.copyOf(next, m + 1);
+  }
+
+  /** Builds trees bottom up from keys added in increasing order. */
+  public final class Builder {
+    private final Writer w;
+    private final List<Node> leaves = new ArrayList<>();
+    private byte[] lastKey;
+
+    Builder(final Alloc alloc) {
+      this.w = new Writer(alloc);
+    }
+
+    /** Adds an entry; keys must increase. */
+    public void add(final byte[] key, final byte[] value) {
+      if (lastKey != null && Arrays.compareUnsigned(key, lastKey) <= 0) {
+        throw new IllegalArgumentException("keys must be added in increasing order");
+      }
+      final LeafBuf b = w.leaf;
+      final int size = b.entrySize(key.length, value.length);
+      if (b.size > 0) {
+        final int pl = Math.min(prefix, commonPrefix(b.keys[0], key));
+        final long bytes = b.bytes + size - (long) (b.size + 1) * pl + pl;
+        if (bytes > pageSize - HDR) {
+          flushLeaf();
+          prefix = key.length;
+        } else {
+          prefix = pl;
+        }
+      } else {
+        prefix = key.length;
+      }
+      b.addNew(key, value);
+      lastKey = key;
+    }
+
+    private int prefix;
+
+    private void flushLeaf() {
+      final LeafBuf b = w.leaf;
+      final byte[] first = b.keys[0];
+      final long pid = w.writeLeaf(b, 0, b.size);
+      leaves.add(new Node(leaves.isEmpty() ? null : separator(prevLast, first), pid));
+      prevLast = b.keys[b.size - 1];
+      b.reset();
+    }
+
+    private byte[] prevLast;
+
+    /** Finishes the tree and returns its root (0 when empty). */
+    public long finish() {
+      if (w.leaf.size > 0) {
+        flushLeaf();
+      }
+      if (leaves.isEmpty()) {
+        return 0;
+      }
+      return w.finishRoot(leaves);
+    }
+  }
+
+  public Builder builder(final Alloc alloc) {
+    return new Builder(alloc);
+  }
+
+  /** Entries of a leaf being built: existing cells referenced in place, or new values. */
+  private final class LeafBuf {
+    static final int INLINE_PAGE = 0;
+    static final int OVERFLOW = 1;
+    static final int NEW = 2;
+
+    byte[][] keys = new byte[256][];
+    int[] kind = new int[256];
+    MemorySegment[] vseg = new MemorySegment[256];
+    long[] voff = new long[256]; // page offset of inline value, or overflow pid
+    int[] vlen = new int[256];
+    byte[][] vnew = new byte[256][];
+    // overflow values: info (with the tail bit) and the tail kept in the cell, in a page or array
+    int[] vinfo = new int[256];
+    MemorySegment[] tseg = new MemorySegment[256];
+    long[] toff = new long[256];
+    byte[][] tarr = new byte[256][];
+    int size;
+    int newCount; // entries added by this write, not kept from the page
+    long bytes; // slot + cell bytes
+
+    final Alloc alloc;
+
+    LeafBuf(final Alloc alloc) {
+      this.alloc = alloc;
+    }
+
+    void reset() {
+      Arrays.fill(keys, 0, size, null);
+      Arrays.fill(vseg, 0, size, null);
+      Arrays.fill(vnew, 0, size, null);
+      Arrays.fill(tseg, 0, size, null);
+      Arrays.fill(tarr, 0, size, null);
+      size = 0;
+      newCount = 0;
+      bytes = 0;
+    }
+
+    private void grow() {
+      final int n = keys.length * 2;
+      keys = Arrays.copyOf(keys, n);
+      kind = Arrays.copyOf(kind, n);
+      vseg = Arrays.copyOf(vseg, n);
+      voff = Arrays.copyOf(voff, n);
+      vlen = Arrays.copyOf(vlen, n);
+      vnew = Arrays.copyOf(vnew, n);
+      vinfo = Arrays.copyOf(vinfo, n);
+      tseg = Arrays.copyOf(tseg, n);
+      toff = Arrays.copyOf(toff, n);
+      tarr = Arrays.copyOf(tarr, n);
+    }
+
+    int entrySize(final int klen, final int valueLen) {
+      return LEAF_SLOT + klen + 4 + newCellValueBytes(valueLen);
+    }
+
+    void addExisting(final MemorySegment s, final long p, final int i) {
+      if (size == keys.length) {
+        grow();
+      }
+      final long slot = Pages.leafSlot(p, i);
+      final int off = s.get(SHORT, slot) & 0xFFFF;
+      final int slen = s.get(SHORT, slot + 2) & 0xFFFF;
+      keys[size] = readKey(s, p, i);
+      final int klen = keys[size].length;
+      final long c = p + off + slen;
+      final int info = s.get(INT, c);
+      if ((info & OVERFLOW_BIT) != 0) {
+        kind[size] = OVERFLOW;
+        voff[size] = s.get(LONG, c + 4);
+        vlen[size] = info & LEN_MASK;
+        vinfo[size] = info;
+        tseg[size] = s;
+        toff[size] = c + 12;
+        tarr[size] = null;
+        bytes += LEAF_SLOT + klen + 4 + cellValueBytes(info);
+      } else {
+        kind[size] = INLINE_PAGE;
+        vseg[size] = s;
+        voff[size] = c + 4;
+        vlen[size] = info;
+        bytes += LEAF_SLOT + klen + 4 + info;
+      }
+      size++;
+    }
+
+    void addNew(final byte[] key, final byte[] value) {
+      if (size == keys.length) {
+        grow();
+      }
+      newCount++;
+      keys[size] = key;
+      vlen[size] = value.length;
+      if (value.length > maxInline) {
+        final long[] pid = new long[1];
+        final int info = writeOverflow(value, alloc, pid);
+        kind[size] = OVERFLOW;
+        voff[size] = pid[0];
+        vinfo[size] = info;
+        tseg[size] = null;
+        tarr[size] = value;
+        toff[size] = value.length - tailOf(info);
+        bytes += LEAF_SLOT + key.length + 4 + cellValueBytes(info);
+      } else {
+        kind[size] = NEW;
+        vnew[size] = value;
+        bytes += LEAF_SLOT + key.length + 4 + value.length;
+      }
+      size++;
+    }
+
+    int sizeOf(final int i) {
+      return LEAF_SLOT + keys[i].length + 4 + (kind[i] == OVERFLOW ? cellValueBytes(vinfo[i]) : vlen[i]);
+    }
+
+    /** Writes the cell value part of entry i at vi (just past where the value info goes). */
+    void writeValue(final int i, final MemorySegment d, final long vi) {
+      switch (kind[i]) {
+        case OVERFLOW -> {
+          d.set(INT, vi, vinfo[i]);
+          d.set(LONG, vi + 4, voff[i]);
+          final int tail = tailOf(vinfo[i]);
+          if (tail > 0) {
+            if (tarr[i] != null) {
+              MemorySegment.copy(tarr[i], (int) toff[i], d, BYTE, vi + 12, tail);
+            } else {
+              MemorySegment.copy(tseg[i], toff[i], d, vi + 12, tail);
+            }
+          }
+        }
+        case INLINE_PAGE -> {
+          d.set(INT, vi, vlen[i]);
+          MemorySegment.copy(vseg[i], voff[i], d, vi + 4, vlen[i]);
+        }
+        default -> {
+          d.set(INT, vi, vlen[i]);
+          MemorySegment.copy(vnew[i], 0, d, BYTE, vi + 4, vlen[i]);
+        }
+      }
+    }
+  }
+
+  private final class Writer {
+    final Alloc alloc;
+    final LeafBuf leaf;
+
+    Writer(final Alloc alloc) {
+      this.alloc = alloc;
+      this.leaf = new LeafBuf(alloc);
+    }
+
+    List<Node> applyNode(final long pid, final Ops ops, final int lo, final int hi) {
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      return s.get(BYTE, p) == BRANCH ? applyBranch(pid, ops, lo, hi) : applyLeaf(pid, ops, lo, hi);
+    }
+
+    // plan of a leaf rewrite: runs of existing entries and new entries
+    private int[] planA = new int[64]; // run start, or -1 - op index for a new entry
+    private int[] planB = new int[64]; // run end
+    private int planSize;
+
+    private void plan(final int a, final int b) {
+      if (planSize == planA.length) {
+        planA = Arrays.copyOf(planA, planSize * 2);
+        planB = Arrays.copyOf(planB, planSize * 2);
+      }
+      planA[planSize] = a;
+      planB[planSize] = b;
+      planSize++;
+    }
+
+    /**
+     * Rewrites a leaf by copying the runs of unchanged cells with one copy each. Falls back to the
+     * general path when the result does not fit in one page.
+     */
+    List<Node> applyLeaf(final long pid, final Ops ops, final int lo, final int hi) {
+      if (pid == 0) {
+        return applyLeafGeneral(pid, ops, lo, hi);
+      }
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      final int cnt = Pages.count(s, p);
+      final int pl = Pages.prefixLen(s, p);
+      final byte[][] keys = ops.keys();
+      final byte[][] vals = ops.vals();
+      planSize = 0;
+      boolean changed = false;
+      long bytes = pl;
+      int i = 0;
+      for (int j = lo; j < hi; j++) {
+        final byte[] k = keys[j];
+        final int pos = Pages.leafSearchFrom(s, p, k, i, cnt);
+        final int ins = pos >= 0 ? pos : -pos - 1;
+        if (ins > i) {
+          plan(i, ins);
+          bytes += runBytes(s, p, i, ins);
+        }
+        final byte[] v = vals[j];
+        if (pos >= 0) {
+          final long slot = Pages.leafSlot(p, pos);
+          final int off = s.get(SHORT, slot) & 0xFFFF;
+          final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
+          final long cell = p + off + klen;
+          final int info = s.get(INT, cell);
+          if (v != null
+              && (info & OVERFLOW_BIT) == 0
+              && info == v.length
+              && MemorySegment.mismatch(
+                      s, cell + 4, cell + 4 + info, MemorySegment.ofArray(v), 0, v.length)
+                  == -1) {
+            // same value: the cell stays, as part of the next run
+            i = pos;
+            continue;
+          }
+          changed = true;
+          if (v != null) {
+            plan(-1 - j, 0);
+            bytes += LEAF_SLOT + k.length - pl + 4 + newCellValueBytes(v.length);
+          }
+          i = pos + 1;
+        } else {
+          i = ins;
+          if (v != null) {
+            changed = true;
+            if (pl > 0 && Pages.comparePrefix(k, s, p, pl) != 0) {
+              // a new key outside the page prefix: the page needs a shorter one
+              return applyLeafGeneral(pid, ops, lo, hi);
+            }
+            plan(-1 - j, 0);
+            bytes += LEAF_SLOT + k.length - pl + 4 + newCellValueBytes(v.length);
+          }
+        }
+      }
+      if (!changed) {
+        return List.of(new Node(null, pid));
+      }
+      if (i < cnt) {
+        plan(i, cnt);
+        bytes += runBytes(s, p, i, cnt);
+      }
+      if (bytes > pageSize - HDR || bytes == pl) {
+        return applyLeafGeneral(pid, ops, lo, hi);
+      }
+      // free the overflow runs of the replaced and deleted entries
+      i = 0;
+      for (int j = lo; j < hi; j++) {
+        final int pos = Pages.leafSearchFrom(s, p, keys[j], i, cnt);
+        if (pos >= 0) {
+          final long slot = Pages.leafSlot(p, pos);
+          final long cell =
+              p + (s.get(SHORT, slot) & 0xFFFF) + (s.get(SHORT, slot + 2) & 0xFFFF);
+          final int info = s.get(INT, cell);
+          // overflow values are never kept as "same": a found one is replaced or deleted
+          freeOverflow(s, cell, info);
+          i = pos + 1;
+        } else {
+          i = -pos - 1;
+        }
+      }
+      final long npid = alloc.allocate(1);
+      final MemorySegment d = alloc.stage(npid, 1);
+      final long q = 0;
+      int cell = pageSize - pl;
+      if (pl > 0) {
+        MemorySegment.copy(s, p + Pages.prefixOff(s, p), d, q + cell, pl);
+      }
+      final int prefixOff = cell;
+      int n = 0;
+      for (int e = 0; e < planSize; e++) {
+        final int a = planA[e];
+        if (a >= 0) {
+          final int b = planB[e];
+          // cells of a run are contiguous, entry a at the top
+          final int top = cellEnd(s, p, a);
+          final int bottom = s.get(SHORT, Pages.leafSlot(p, b - 1)) & 0xFFFF;
+          final int len = top - bottom;
+          cell -= len;
+          MemorySegment.copy(s, p + bottom, d, q + cell, len);
+          MemorySegment.copy(s, Pages.leafSlot(p, a), d, Pages.leafSlot(q, n), (long) (b - a) * LEAF_SLOT);
+          final int delta = cell - bottom;
+          for (int x = 0; x < b - a; x++) {
+            final long slot = Pages.leafSlot(q, n + x);
+            d.set(SHORT, slot, (short) ((d.get(SHORT, slot) & 0xFFFF) + delta));
+          }
+          n += b - a;
+        } else {
+          final int j = -1 - a;
+          cell = writeNewCell(d, q, cell, n, keys[j], pl, vals[j]);
+          n++;
+        }
+      }
+      d.set(BYTE, q, LEAF);
+      d.set(BYTE, q + 1, (byte) 0);
+      d.set(SHORT, q + 2, (short) n);
+      d.set(SHORT, q + 4, (short) pl);
+      d.set(SHORT, q + 6, (short) (pl > 0 ? prefixOff : 0));
+      d.set(LONG, q + 8, 0L);
+      alloc.free(pid, 1);
+      return List.of(new Node(null, npid));
+    }
+
+    /** Bytes of slots and cells of the entries [a, b) of a leaf. */
+    private long runBytes(final MemorySegment s, final long p, final int a, final int b) {
+      final int top = cellEnd(s, p, a);
+      final int bottom = s.get(SHORT, Pages.leafSlot(p, b - 1)) & 0xFFFF;
+      return (long) (b - a) * LEAF_SLOT + (top - bottom);
+    }
+
+    /** End offset (exclusive) of the cell of entry i. */
+    private int cellEnd(final MemorySegment s, final long p, final int i) {
+      final long slot = Pages.leafSlot(p, i);
+      final int off = s.get(SHORT, slot) & 0xFFFF;
+      final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
+      final int info = s.get(INT, p + off + klen);
+      return off + klen + 4 + cellValueBytes(info);
+    }
+
+    /** Writes a new cell below the given offset and its slot n; returns the new cell offset. */
+    private int writeNewCell(
+        final MemorySegment d,
+        final long q,
+        final int below,
+        final int n,
+        final byte[] k,
+        final int pl,
+        final byte[] v) {
+      final boolean ovf = v.length > maxInline;
+      final int slen = k.length - pl;
+      final int cell = below - (slen + 4 + newCellValueBytes(v.length));
+      final long c = q + cell;
+      MemorySegment.copy(k, pl, d, BYTE, c, slen);
+      final long vi = c + slen;
+      if (ovf) {
+        final long[] opid = new long[1];
+        final int info = writeOverflow(v, alloc, opid);
+        d.set(INT, vi, info);
+        d.set(LONG, vi + 4, opid[0]);
+        final int tail = tailOf(info);
+        if (tail > 0) {
+          MemorySegment.copy(v, v.length - tail, d, BYTE, vi + 12, tail);
+        }
+      } else {
+        d.set(INT, vi, v.length);
+        MemorySegment.copy(v, 0, d, BYTE, vi + 4, v.length);
+      }
+      final long slot = Pages.leafSlot(q, n);
+      d.set(SHORT, slot, (short) cell);
+      d.set(SHORT, slot + 2, (short) slen);
+      d.set(INT, slot + 4, Pages.head(k, pl));
+      return cell;
+    }
+
+    List<Node> applyLeafGeneral(final long pid, final Ops ops, final int lo, final int hi) {
+      MemorySegment s = null;
+      long p = 0;
+      int cnt = 0;
+      if (pid != 0) {
+        s = file.segment(pid);
+        p = file.offset(pid);
+        cnt = Pages.count(s, p);
+      }
+      final byte[][] keys = ops.keys();
+      final byte[][] vals = ops.vals();
+      final LeafBuf b = leaf;
+      b.reset();
+      boolean changed = false;
+      int i = 0;
+      int j = lo;
+      while (i < cnt || j < hi) {
+        if (j >= hi) {
+          b.addExisting(s, p, i++);
+          continue;
+        }
+        if (i >= cnt) {
+          if (vals[j] != null) {
+            b.addNew(keys[j], vals[j]);
+            changed = true;
+          }
+          j++;
+          continue;
+        }
+        final long slot = Pages.leafSlot(p, i);
+        final int off = s.get(SHORT, slot) & 0xFFFF;
+        final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
+        final int c = Pages.compareLeafKey(keys[j], s, p, i);
+        if (c < 0) {
+          if (vals[j] != null) {
+            b.addNew(keys[j], vals[j]);
+            changed = true;
+          }
+          j++;
+        } else if (c > 0) {
+          b.addExisting(s, p, i++);
+        } else {
+          final long cell = p + off + klen;
+          final int info = s.get(INT, cell);
+          final byte[] v = vals[j];
+          if (v == null) {
+            freeOverflow(s, cell, info);
+            changed = true;
+          } else if ((info & OVERFLOW_BIT) == 0
+              && info == v.length
+              && MemorySegment.mismatch(s, cell + 4, cell + 4 + info, MemorySegment.ofArray(v), 0, v.length)
+                  == -1) {
+            // same value: keep the cell
+            b.addExisting(s, p, i);
+          } else {
+            freeOverflow(s, cell, info);
+            b.addNew(keys[j], v);
+            changed = true;
+          }
+          i++;
+          j++;
+        }
+      }
+      if (!changed) {
+        return pid == 0 ? EMPTY : List.of(new Node(null, pid));
+      }
+      if (pid != 0) {
+        alloc.free(pid, 1);
+      }
+      if (b.size == 0) {
+        return EMPTY;
+      }
+      return packLeaf(b);
+    }
+
+    private void freeOverflow(final MemorySegment s, final long cell, final int info) {
+      if ((info & OVERFLOW_BIT) != 0) {
+        alloc.free(s.get(LONG, cell + 4), pagesOf(info));
+      }
+    }
+
+    List<Node> packLeaf(final LeafBuf b) {
+      final int cap = pageSize - HDR;
+      // first pass: fill pages to the brim to know how many are needed
+      long total = 0;
+      int pages = 0;
+      for (int start = 0; start < b.size; ) {
+        final int end = fill(b, start, cap, Long.MAX_VALUE);
+        total += pageBytes(b, start, end);
+        pages++;
+        start = end;
+      }
+      if (pages == 1) {
+        return List.of(new Node(null, writeLeaf(b, 0, b.size)));
+      }
+      // mostly new entries, as in a bulk load into a key range: pages full, as the builder makes
+      // them; otherwise split evenly, leaving room for the inserts to come
+      final long target =
+          b.newCount * 4L >= b.size ? Long.MAX_VALUE : (total + pages - 1) / pages;
+      final List<Node> out = new ArrayList<>(pages + 1);
+      for (int start = 0; start < b.size; ) {
+        final int end = fill(b, start, cap, target);
+        final long pid = writeLeaf(b, start, end);
+        out.add(new Node(start == 0 ? null : separator(b.keys[start - 1], b.keys[start]), pid));
+        start = end;
+      }
+      return out;
+    }
+
+    /** End of the page starting at start: as many entries as fit, closing once past target. */
+    private int fill(final LeafBuf b, final int start, final int cap, final long target) {
+      final byte[] first = b.keys[start];
+      int pl = first.length;
+      long raw = b.sizeOf(start);
+      long bytes = raw;
+      int n = 1;
+      int i = start + 1;
+      for (; i < b.size; i++) {
+        if (bytes >= target) {
+          break;
+        }
+        final int npl = Math.min(pl, commonPrefix(first, b.keys[i]));
+        final long nraw = raw + b.sizeOf(i);
+        final long nbytes = nraw - (long) (n + 1) * npl + npl;
+        if (nbytes > cap) {
+          break;
+        }
+        pl = npl;
+        raw = nraw;
+        bytes = nbytes;
+        n++;
+      }
+      return i;
+    }
+
+    private long pageBytes(final LeafBuf b, final int from, final int to) {
+      final int pl = commonPrefix(b.keys[from], b.keys[to - 1]);
+      long raw = 0;
+      for (int i = from; i < to; i++) {
+        raw += b.sizeOf(i);
+      }
+      return raw - (long) (to - from) * pl + pl;
+    }
+
+    long writeLeaf(final LeafBuf b, final int from, final int to) {
+      final long pid = alloc.allocate(1);
+      final MemorySegment s = alloc.stage(pid, 1);
+      final long p = 0;
+      final int pl = to - from == 1 ? 0 : commonPrefix(b.keys[from], b.keys[to - 1]);
+      int cell = pageSize - pl;
+      if (pl > 0) {
+        MemorySegment.copy(b.keys[from], 0, s, BYTE, p + cell, pl);
+      }
+      s.set(BYTE, p, LEAF);
+      s.set(BYTE, p + 1, (byte) 0);
+      s.set(SHORT, p + 2, (short) (to - from));
+      s.set(SHORT, p + 4, (short) pl);
+      s.set(SHORT, p + 6, (short) (pl > 0 ? cell : 0));
+      s.set(LONG, p + 8, 0L);
+      for (int i = from; i < to; i++) {
+        final byte[] k = b.keys[i];
+        final int slen = k.length - pl;
+        final int vsize =
+            b.kind[i] == LeafBuf.OVERFLOW ? cellValueBytes(b.vinfo[i]) : b.vlen[i];
+        cell -= slen + 4 + vsize;
+        final long c = p + cell;
+        MemorySegment.copy(k, pl, s, BYTE, c, slen);
+        b.writeValue(i, s, c + slen);
+        final long slot = Pages.leafSlot(p, i - from);
+        s.set(SHORT, slot, (short) cell);
+        s.set(SHORT, slot + 2, (short) slen);
+        s.set(INT, slot + 4, Pages.head(k, pl));
+      }
+      return pid;
+    }
+
+    List<Node> applyBranch(final long pid, final Ops ops, final int lo, final int hi) {
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      final int cnt = Pages.count(s, p);
+      // replacement per child index (+1), null when unchanged
+      List<Node>[] repl = null;
+      int j = lo;
+      final byte[][] keys = ops.keys();
+      while (j < hi) {
+        // the child holding the next key, then the keys up to the child after it
+        final int c = Pages.branchSearch(s, p, keys[j], Pages.head(keys[j]));
+        final int end;
+        if (c + 1 < cnt) {
+          final long slot = Pages.branchSlot(p, c + 1);
+          final long off = p + (s.get(SHORT, slot) & 0xFFFF);
+          final int len = s.get(SHORT, slot + 2) & 0xFFFF;
+          end = lowerBound(keys, j + 1, hi, s, off, len);
+        } else {
+          end = hi;
+        }
+        final long child = Pages.branchChild(s, p, c);
+        final List<Node> res = applyNode(child, ops, j, end);
+        j = end;
+        if (res.size() == 1 && res.get(0).pid == child) {
+          continue;
+        }
+        if (repl == null) {
+          repl = newReplacements(cnt + 1);
+        }
+        repl[c + 1] = res;
+      }
+      if (repl == null) {
+        return List.of(new Node(null, pid));
+      }
+      boolean oneToOne = true;
+      for (final List<Node> r : repl) {
+        if (r != null && r.size() != 1) {
+          oneToOne = false;
+          break;
+        }
+      }
+      if (oneToOne) {
+        // same separators: copy the page and patch the child pointers
+        final long npid = alloc.allocate(1);
+        final MemorySegment d = alloc.stage(npid, 1);
+        final long q = 0;
+        MemorySegment.copy(s, p, d, q, pageSize);
+        if (repl[0] != null) {
+          d.set(LONG, q + 8, repl[0].get(0).pid);
+        }
+        for (int c = 0; c < cnt; c++) {
+          final List<Node> r = repl[c + 1];
+          if (r != null) {
+            d.set(LONG, Pages.branchSlot(q, c) + 8, r.get(0).pid);
+          }
+        }
+        alloc.free(pid, 1);
+        return List.of(new Node(null, npid));
+      }
+      final List<Node> entries = new ArrayList<>(cnt + 8);
+      for (int c = -1; c < cnt; c++) {
+        final byte[] sep;
+        if (c < 0) {
+          sep = null;
+        } else {
+          final long slot = Pages.branchSlot(p, c);
+          sep =
+              Pages.copyBytes(
+                  s, p + (s.get(SHORT, slot) & 0xFFFF), s.get(SHORT, slot + 2) & 0xFFFF);
+        }
+        final List<Node> r = repl[c + 1];
+        if (r == null) {
+          entries.add(new Node(sep, Pages.branchChild(s, p, c)));
+        } else {
+          for (int k = 0; k < r.size(); k++) {
+            entries.add(k == 0 ? new Node(sep, r.get(0).pid) : r.get(k));
+          }
+        }
+      }
+      alloc.free(pid, 1);
+      if (entries.isEmpty()) {
+        return EMPTY;
+      }
+      return packBranch(entries);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static List<Node>[] newReplacements(final int n) {
+      return new List[n];
+    }
+
+    /** First index in [lo, hi) whose key is >= the page key. */
+    private int lowerBound(
+        final byte[][] keys,
+        final int lo,
+        final int hi,
+        final MemorySegment s,
+        final long off,
+        final int len) {
+      int a = lo;
+      int b = hi;
+      while (a < b) {
+        final int mid = (a + b) >>> 1;
+        if (Pages.compare(keys[mid], s, off, len) < 0) {
+          a = mid + 1;
+        } else {
+          b = mid;
+        }
+      }
+      return a;
+    }
+
+    /** Packs branch entries (the first one's separator is ignored) into pages. */
+    List<Node> packBranch(final List<Node> entries) {
+      final int cap = pageSize - HDR;
+      long total = 0;
+      for (int i = 1; i < entries.size(); i++) {
+        total += BRANCH_SLOT + entries.get(i).sep.length;
+      }
+      if (total <= cap) {
+        return List.of(new Node(null, writeBranch(entries, 0, entries.size())));
+      }
+      final long pages = (total + cap - 1) / cap;
+      final long target = (total + pages - 1) / pages;
+      final List<Node> out = new ArrayList<>();
+      int start = 0;
+      long cur = 0;
+      for (int i = 1; i < entries.size(); i++) {
+        final int sz = BRANCH_SLOT + entries.get(i).sep.length;
+        if (cur > 0 && (cur + sz > cap || cur >= target)) {
+          // entry i starts the next page, its separator goes up
+          out.add(new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, i)));
+          start = i;
+          cur = 0;
+          continue;
+        }
+        cur += sz;
+      }
+      out.add(
+          new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, entries.size())));
+      return out;
+    }
+
+    long writeBranch(final List<Node> entries, final int from, final int to) {
+      final long pid = alloc.allocate(1);
+      final MemorySegment s = alloc.stage(pid, 1);
+      final long p = 0;
+      s.set(BYTE, p, BRANCH);
+      s.set(BYTE, p + 1, (byte) 0);
+      s.set(SHORT, p + 2, (short) (to - from - 1));
+      s.set(INT, p + 4, 0);
+      s.set(LONG, p + 8, entries.get(from).pid);
+      int cell = pageSize;
+      for (int i = from + 1; i < to; i++) {
+        final Node n = entries.get(i);
+        cell -= n.sep.length;
+        MemorySegment.copy(n.sep, 0, s, BYTE, p + cell, n.sep.length);
+        final long slot = Pages.branchSlot(p, i - from - 1);
+        s.set(SHORT, slot, (short) cell);
+        s.set(SHORT, slot + 2, (short) n.sep.length);
+        s.set(INT, slot + 4, Pages.head(n.sep));
+        s.set(LONG, slot + 8, n.pid);
+      }
+      return pid;
+    }
+
+    long finishRoot(final List<Node> res) {
+      List<Node> level = res;
+      if (level.isEmpty()) {
+        return 0;
+      }
+      while (level.size() > 1) {
+        level = packBranch(level);
+      }
+      long root = level.get(0).pid;
+      // collapse branches with a single child
+      while (true) {
+        MemorySegment s = alloc.staged(root);
+        long p = 0;
+        if (s == null) {
+          s = file.segment(root);
+          p = file.offset(root);
+        }
+        if (s.get(BYTE, p) != BRANCH || Pages.count(s, p) > 0) {
+          return root;
+        }
+        final long child = Pages.leftmost(s, p);
+        alloc.free(root, 1);
+        root = child;
+      }
+    }
+  }
+}

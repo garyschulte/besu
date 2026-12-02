@@ -1386,6 +1386,8 @@ public class BesuCommand implements DefaultCommandValues, Runnable {
     rocksDBPlugin = new RocksDBPlugin();
     rocksDBPlugin.register(besuPluginContext);
     new InMemoryStoragePlugin().register(besuPluginContext);
+    new org.hyperledger.besu.plugin.services.storage.pagestore.PageStorePlugin()
+        .register(besuPluginContext);
 
     // register default security module
     securityModuleService.register(
