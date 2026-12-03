@@ -120,6 +120,21 @@ public class PageStoreKeyValueStorageFactory implements KeyValueStorageFactory {
         "pagestore_checkpoints_completed",
         "Checkpoints completed since the store was opened",
         store::completedCheckpoints);
+    final var reads =
+        metrics.createLabelledSuppliedCounter(
+            category,
+            "pagestore_reads",
+            "Point reads per tree and outcome: found, absent (a leaf was read), filtered (ruled out by the key filter)",
+            "tree",
+            "result");
+    final String[] outcomes = {"found", "absent", "filtered"};
+    for (int t = 0; t < store.treeCount(); t++) {
+      final int tree = t;
+      for (int o = 0; o < outcomes.length; o++) {
+        final int outcome = o;
+        reads.labels(() -> store.readCount(tree, outcome), store.treeLabel(tree), outcomes[o]);
+      }
+    }
   }
 
   private static DatabaseMetadata readMetadata(final BesuConfiguration configuration) {

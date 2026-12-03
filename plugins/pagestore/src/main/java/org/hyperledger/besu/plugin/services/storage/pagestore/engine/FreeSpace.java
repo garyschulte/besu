@@ -64,11 +64,23 @@ final class FreeSpace {
   private long pendingPages;
   private long nextPid;
   private final PageFile file;
+  // told about page ids handed out again, whose cached copies are stale from now on
+  private BTree reuseListener;
 
   FreeSpace(final PageFile file, final long nextPid) {
     this.file = file;
     this.nextPid = nextPid;
     file.ensureMapped(nextPid);
+  }
+
+  void onReuse(final BTree listener) {
+    this.reuseListener = listener;
+  }
+
+  private void reused(final long pid, final int n) {
+    if (reuseListener != null) {
+      reuseListener.pagesReused(pid, n);
+    }
   }
 
   long nextPid() {
@@ -93,6 +105,7 @@ final class FreeSpace {
           reusablePages--;
           lowWater = i + 1;
           bornSinceCapture.set(i);
+          reused(i, 1);
           return i;
         }
       } else {
@@ -103,6 +116,7 @@ final class FreeSpace {
             reusable.clear(i, i + n);
             reusablePages -= n;
             bornSinceCapture.set(i, i + n);
+            reused(i, n);
             return i;
           }
           i = reusable.nextSetBit(end);

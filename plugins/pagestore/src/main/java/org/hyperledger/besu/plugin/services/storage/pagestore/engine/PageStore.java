@@ -92,6 +92,7 @@ public final class PageStore implements AutoCloseable {
   private final List<byte[]> treeIds;
   // bloom filters of the keys of some trees (null: none): a ruled-out lookup reads no page
   private volatile KeyFilter[] filters = new KeyFilter[0];
+  private final List<Thread> filterBuilders = new ArrayList<>();
   // per tree: values carry a ValueCodec header, compressed when worth it
   private boolean[] encoded;
   private final Supplier<Roots> currentSupplier = () -> this.current;
@@ -158,6 +159,7 @@ public final class PageStore implements AutoCloseable {
       encoded = new boolean[0];
       roots = new long[0];
       free = new FreeSpace(file, 2);
+      free.onReuse(btree);
       checkpointSeq = 0;
       metaWalSeq = 1;
       olderMetaWalSeq = 1;
@@ -170,6 +172,7 @@ public final class PageStore implements AutoCloseable {
       treeIds = new ArrayList<>(meta.treeIds);
       encoded = meta.encoded.clone();
       free = new FreeSpace(file, meta.nextPid);
+      free.onReuse(btree);
       loadFreelist(meta);
       checkpointSeq = meta.checkpointSeq;
       lastFreelistPid = meta.freelistPid;
@@ -198,9 +201,14 @@ public final class PageStore implements AutoCloseable {
   }
 
   /**
-   * Builds the key filters of the trees named by -Dpagestore.filterTrees (comma separated hex tree
+   * Sets up the key filters of the trees named by -Dpagestore.filterTrees (comma separated hex tree
    * ids, default 07: code, which a sync probes for mostly absent keys), each sized for
-   * -Dpagestore.filterKeys keys (default 32M), from the keys the tree holds.
+   * -Dpagestore.filterKeys keys (default 32M).
+   *
+   * <p>A filter saved by a clean close at the current version is loaded as is. Otherwise an empty
+   * filter is installed right away, so every later commit adds its keys to it, and a background
+   * thread adds the keys the tree holds now, from a view pinned here; the filter is consulted once
+   * that is done. Opening never waits for a scan of a big tree.
    */
   private void buildFilters() {
     final KeyFilter[] f = new KeyFilter[treeIds.size()];
@@ -214,29 +222,122 @@ public final class PageStore implements AutoCloseable {
       if (t < 0) {
         continue;
       }
-      final long t0 = System.nanoTime();
-      final KeyFilter kf = new KeyFilter(expected);
-      long n = 0;
-      if (current.roots[t] != 0) {
-        for (final Cursor c = new Cursor(btree, current.roots[t]).first(); c.isValid(); c.next()) {
-          kf.add(c.key());
-          n++;
-        }
+      final KeyFilter saved = KeyFilter.load(filterFile(t), current.version);
+      if (saved != null) {
+        f[t] = saved;
+        LOG.info("key filter for tree {}: loaded, {} MB", hex.trim(), saved.bytes() >> 20);
+        continue;
       }
+      final KeyFilter kf = new KeyFilter(expected);
       f[t] = kf;
-      LOG.info(
-          "key filter for tree {}: {} keys, {} MB, built in {} ms",
-          hex.trim(),
-          n,
-          kf.bytes() >> 20,
-          (System.nanoTime() - t0) / 1_000_000);
+      if (current.roots[t] == 0) {
+        kf.markReady();
+        continue;
+      }
+      final View v = view();
+      final Thread builder =
+          new Thread(
+              () -> {
+                final long t0 = System.nanoTime();
+                long n = 0;
+                try (v) {
+                  for (final Cursor c = v.cursor(t).first(); c.isValid(); c.next()) {
+                    if (closed.get()) {
+                      return;
+                    }
+                    kf.add(c.key());
+                    n++;
+                  }
+                  kf.markReady();
+                  LOG.info(
+                      "key filter for tree {}: {} keys, {} MB, built in {} ms",
+                      hex.trim(),
+                      n,
+                      kf.bytes() >> 20,
+                      (System.nanoTime() - t0) / 1_000_000);
+                } catch (final RuntimeException e) {
+                  if (!closed.get()) {
+                    LOG.warn("key filter for tree {} not built: {}", hex.trim(), e.toString());
+                  }
+                }
+              },
+              "pagestore-keyfilter-" + hex.trim());
+      builder.setDaemon(true);
+      filterBuilders.add(builder);
+      builder.start();
     }
     filters = f;
   }
 
+  private Path filterFile(final int tree) {
+    return dir.resolve("keyfilter-" + java.util.HexFormat.of().formatHex(treeIds.get(tree)) + ".bin");
+  }
+
+  /** Saves the ready key filters as of the current version; under the write lock, at close. */
+  private void saveFilters() {
+    final KeyFilter[] f = filters;
+    for (int t = 0; t < f.length; t++) {
+      final Path file = filterFile(t);
+      try {
+        if (f[t] != null && f[t].ready()) {
+          f[t].save(file, current.version);
+        } else {
+          java.nio.file.Files.deleteIfExists(file);
+        }
+      } catch (final java.io.IOException e) {
+        LOG.warn("key filter for tree {} not saved: {}", t, e.toString());
+      }
+    }
+  }
+
+  // point reads per tree and outcome: the share of absent keys says whether a key filter pays
+  public static final int READ_FOUND = 0;
+  public static final int READ_ABSENT = 1; // descended to a leaf, not there
+  public static final int READ_FILTERED = 2; // ruled out by the key filter, no page read
+  private static final int TREE_SLOTS = 256;
+  private final java.util.concurrent.atomic.LongAdder[] reads = newReadCounters();
+
+  private static java.util.concurrent.atomic.LongAdder[] newReadCounters() {
+    final java.util.concurrent.atomic.LongAdder[] a = new java.util.concurrent.atomic.LongAdder[TREE_SLOTS * 3];
+    for (int i = 0; i < a.length; i++) {
+      a[i] = new java.util.concurrent.atomic.LongAdder();
+    }
+    return a;
+  }
+
+  private void countRead(final int tree, final int outcome) {
+    if (tree < TREE_SLOTS) {
+      reads[tree * 3 + outcome].increment();
+    }
+  }
+
+  private byte[] counted(final int tree, final byte[] value) {
+    countRead(tree, value == null ? READ_ABSENT : READ_FOUND);
+    return value;
+  }
+
+  private boolean counted(final int tree, final boolean found) {
+    countRead(tree, found ? READ_FOUND : READ_ABSENT);
+    return found;
+  }
+
+  /** Point reads of a tree with the given outcome (READ_*) since the store was opened. */
+  public long readCount(final int tree, final int outcome) {
+    return tree < TREE_SLOTS ? reads[tree * 3 + outcome].sum() : 0;
+  }
+
+  /** A printable name of tree: its id as text when printable, else as hex. */
+  public String treeLabel(final int tree) {
+    return treeName(treeIds.get(tree));
+  }
+
   private boolean ruledOut(final int tree, final byte[] key) {
     final KeyFilter[] f = filters;
-    return tree < f.length && f[tree] != null && !f[tree].mightContain(key);
+    if (tree < f.length && f[tree] != null && f[tree].ready() && !f[tree].mightContain(key)) {
+      countRead(tree, READ_FILTERED);
+      return true;
+    }
+    return false;
   }
 
   private void addToFilter(final int tree, final byte[] key) {
@@ -306,7 +407,7 @@ public final class PageStore implements AutoCloseable {
     }
     final Roots r = readers.enterShort(currentSupplier);
     try {
-      return decode(tree, btree.get(r.roots[tree], key));
+      return counted(tree, decode(tree, btree.get(r.roots[tree], key)));
     } finally {
       readers.exitShort(r);
     }
@@ -318,7 +419,7 @@ public final class PageStore implements AutoCloseable {
     }
     final Roots r = readers.enterShort(currentSupplier);
     try {
-      return btree.contains(r.roots[tree], key);
+      return counted(tree, btree.contains(r.roots[tree], key));
     } finally {
       readers.exitShort(r);
     }
@@ -330,7 +431,10 @@ public final class PageStore implements AutoCloseable {
     try {
       final long root = r.roots[tree];
       for (int i = 0; i < out.length; i++) {
-        out[i] = ruledOut(tree, keys.get(i)) ? null : decode(tree, btree.get(root, keys.get(i)));
+        out[i] =
+            ruledOut(tree, keys.get(i))
+                ? null
+                : counted(tree, decode(tree, btree.get(root, keys.get(i))));
       }
     } finally {
       readers.exitShort(r);
@@ -357,11 +461,11 @@ public final class PageStore implements AutoCloseable {
     }
 
     public byte[] get(final int tree, final byte[] key) {
-      return ruledOut(tree, key) ? null : decode(tree, btree.get(roots.roots[tree], key));
+      return ruledOut(tree, key) ? null : counted(tree, decode(tree, btree.get(roots.roots[tree], key)));
     }
 
     public boolean contains(final int tree, final byte[] key) {
-      return !ruledOut(tree, key) && btree.contains(roots.roots[tree], key);
+      return !ruledOut(tree, key) && counted(tree, btree.contains(roots.roots[tree], key));
     }
 
     public Cursor cursor(final int tree) {
@@ -1132,7 +1236,22 @@ public final class PageStore implements AutoCloseable {
     }
     writeLock.lock();
     try {
+      // builders stop at their next key once closed is set; they must not outlive the mapping
+      boolean interrupted = false;
+      for (final Thread b : filterBuilders) {
+        while (b.isAlive()) {
+          try {
+            b.join();
+          } catch (final InterruptedException e) {
+            interrupted = true;
+          }
+        }
+      }
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
       checkpointSync();
+      saveFilters();
       checkpointer.shutdown();
       wal.close();
       file.close();

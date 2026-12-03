@@ -29,8 +29,11 @@ final class KeyFilter {
   private static final java.lang.invoke.VarHandle LONG_BE =
       java.lang.invoke.MethodHandles.byteArrayViewVarHandle(
           long[].class, java.nio.ByteOrder.BIG_ENDIAN);
+  private static final long MAGIC = 0x5053_4B46_0001L; // "PSKF" v1
   private final AtomicLongArray bits;
   private final long mask; // bit count - 1 (a power of two)
+  // false while the keys the tree held at open are still being added: not consulted until then
+  private volatile boolean ready;
 
   /** A filter sized for about expectedKeys keys at roughly 1% false positives (10 bits a key). */
   KeyFilter(final long expectedKeys) {
@@ -38,6 +41,64 @@ final class KeyFilter {
     n = Math.min(n, 1L << 36); // 8 GiB of bits at most
     this.bits = new AtomicLongArray((int) (n >>> 6));
     this.mask = n - 1;
+  }
+
+  private KeyFilter(final AtomicLongArray bits) {
+    this.bits = bits;
+    this.mask = (long) bits.length() * 64 - 1;
+  }
+
+  boolean ready() {
+    return ready;
+  }
+
+  void markReady() {
+    ready = true;
+  }
+
+  /** Saves the filter, as of store version version, to file (replaced atomically). */
+  void save(final java.nio.file.Path file, final long version) throws java.io.IOException {
+    final java.nio.file.Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+    try (var out =
+        new java.io.DataOutputStream(
+            new java.io.BufferedOutputStream(java.nio.file.Files.newOutputStream(tmp), 1 << 20))) {
+      out.writeLong(MAGIC);
+      out.writeLong(version);
+      out.writeLong(bits.length());
+      for (int i = 0; i < bits.length(); i++) {
+        out.writeLong(bits.get(i));
+      }
+    }
+    java.nio.file.Files.move(
+        tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+  }
+
+  /** The filter saved in file as of store version version, ready; or null if there is none. */
+  static KeyFilter load(final java.nio.file.Path file, final long version) {
+    if (!java.nio.file.Files.exists(file)) {
+      return null;
+    }
+    try (var in =
+        new java.io.DataInputStream(
+            new java.io.BufferedInputStream(java.nio.file.Files.newInputStream(file), 1 << 20))) {
+      if (in.readLong() != MAGIC || in.readLong() != version) {
+        return null;
+      }
+      final long words = in.readLong();
+      if (words <= 0 || words > (1L << 30) || Long.bitCount(words) != 1) {
+        return null;
+      }
+      final AtomicLongArray a = new AtomicLongArray((int) words);
+      for (int i = 0; i < words; i++) {
+        a.set(i, in.readLong());
+      }
+      final KeyFilter f = new KeyFilter(a);
+      f.ready = true;
+      return f;
+    } catch (final java.io.IOException e) {
+      return null;
+    }
   }
 
   long bytes() {

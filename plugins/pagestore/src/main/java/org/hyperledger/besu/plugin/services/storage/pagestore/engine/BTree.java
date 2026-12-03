@@ -83,6 +83,33 @@ public final class BTree {
     final int ps = pageSize;
     this.leafBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
     this.writeBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
+    this.branches = BranchCache.create(Long.getLong("pagestore.branchCacheMB", 1024) << 20, ps);
+  }
+
+  /** Page ids [pid, pid + n) are handed out again: forget cached copies of them. */
+  void pagesReused(final long pid, final int n) {
+    if (branches != null) {
+      branches.invalidate(pid, n);
+    }
+  }
+
+  /**
+   * The branch page pid as a segment at offset 0 (a cached copy, cached now if need be), or null
+   * if pid is not a branch page.
+   */
+  private MemorySegment branchPage(final long pid) {
+    final BranchCache c = branches;
+    if (c != null) {
+      final MemorySegment hit = c.get(pid);
+      if (hit != null) {
+        return hit;
+      }
+      final long stamp = c.stamp(pid);
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      return s.get(BYTE, p) == BRANCH ? c.put(pid, stamp, s, p) : null;
+    }
+    return null;
   }
 
   public PageFile file() {
@@ -106,6 +133,8 @@ public final class BTree {
   private final ThreadLocal<MemorySegment> leafBuf;
   // the leaf a writer rewrites, read with pread: a mmap fault would read ahead pages it never needs
   private final ThreadLocal<MemorySegment> writeBuf;
+  // heap copies of branch pages for point reads, or null (-Dpagestore.branchCacheMB, default 1024)
+  private final BranchCache branches;
 
   private int height(final long root) {
     final int slot = (int) (root ^ (root >>> 17)) & 255;
@@ -153,6 +182,12 @@ public final class BTree {
         }
         depth = Integer.MAX_VALUE; // the height was off: descend through the mapping
       }
+      final MemorySegment cb = branchPage(pid);
+      if (cb != null) {
+        pid = Pages.branchChild(cb, 0, Pages.branchSearch(cb, 0, key, h));
+        depth--;
+        continue;
+      }
       final MemorySegment s = f.segment(pid);
       final long p = f.offset(pid);
       if (s.get(BYTE, p) == BRANCH) {
@@ -179,6 +214,12 @@ public final class BTree {
           return Pages.leafSearch(b, 0, key) >= 0;
         }
         depth = Integer.MAX_VALUE;
+      }
+      final MemorySegment cb = branchPage(pid);
+      if (cb != null) {
+        pid = Pages.branchChild(cb, 0, Pages.branchSearch(cb, 0, key, h));
+        depth--;
+        continue;
       }
       final MemorySegment s = file.segment(pid);
       final long p = file.offset(pid);
