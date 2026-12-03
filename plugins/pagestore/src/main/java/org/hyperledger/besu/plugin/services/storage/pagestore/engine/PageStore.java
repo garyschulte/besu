@@ -46,6 +46,8 @@ import org.slf4j.LoggerFactory;
  */
 public final class PageStore implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(PageStore.class);
+  // staged pages a commit holds on the heap before it writes them out (64 MB of 8 KB pages)
+  private static final long STAGE_FLUSH_PAGES = Long.getLong("pagestore.stageFlushPages", 8192);
 
   private static final long MAGIC = 0x5453_4750_5553_4542L; // "BESUPGST"
   private static final int FORMAT = 2; // 2: a flags byte per tree
@@ -88,6 +90,8 @@ public final class PageStore implements AutoCloseable {
   private final Wal wal;
   private final FreeSpace free;
   private final List<byte[]> treeIds;
+  // bloom filters of the keys of some trees (null: none): a ruled-out lookup reads no page
+  private volatile KeyFilter[] filters = new KeyFilter[0];
   // per tree: values carry a ValueCodec header, compressed when worth it
   private boolean[] encoded;
   private final Supplier<Roots> currentSupplier = () -> this.current;
@@ -190,6 +194,56 @@ public final class PageStore implements AutoCloseable {
     wal.open(Math.max(metaWalSeq, lastWalSeq() + 1));
     replay();
     checkpointSync();
+    buildFilters();
+  }
+
+  /**
+   * Builds the key filters of the trees named by -Dpagestore.filterTrees (comma separated hex tree
+   * ids, default 07: code, which a sync probes for mostly absent keys), each sized for
+   * -Dpagestore.filterKeys keys (default 32M), from the keys the tree holds.
+   */
+  private void buildFilters() {
+    final KeyFilter[] f = new KeyFilter[treeIds.size()];
+    final String spec = System.getProperty("pagestore.filterTrees", "07");
+    final long expected = Long.getLong("pagestore.filterKeys", 32L << 20);
+    for (final String hex : spec.split(",")) {
+      if (hex.isBlank()) {
+        continue;
+      }
+      final int t = indexOf(java.util.HexFormat.of().parseHex(hex.trim()));
+      if (t < 0) {
+        continue;
+      }
+      final long t0 = System.nanoTime();
+      final KeyFilter kf = new KeyFilter(expected);
+      long n = 0;
+      if (current.roots[t] != 0) {
+        for (final Cursor c = new Cursor(btree, current.roots[t]).first(); c.isValid(); c.next()) {
+          kf.add(c.key());
+          n++;
+        }
+      }
+      f[t] = kf;
+      LOG.info(
+          "key filter for tree {}: {} keys, {} MB, built in {} ms",
+          hex.trim(),
+          n,
+          kf.bytes() >> 20,
+          (System.nanoTime() - t0) / 1_000_000);
+    }
+    filters = f;
+  }
+
+  private boolean ruledOut(final int tree, final byte[] key) {
+    final KeyFilter[] f = filters;
+    return tree < f.length && f[tree] != null && !f[tree].mightContain(key);
+  }
+
+  private void addToFilter(final int tree, final byte[] key) {
+    final KeyFilter[] f = filters;
+    if (tree < f.length && f[tree] != null) {
+      f[tree].add(key);
+    }
   }
 
   public static PageStore open(final Path dir, final Config config, final List<byte[]> trees) {
@@ -247,6 +301,9 @@ public final class PageStore implements AutoCloseable {
   // =====================================================================================
 
   public byte[] get(final int tree, final byte[] key) {
+    if (ruledOut(tree, key)) {
+      return null;
+    }
     final Roots r = readers.enterShort(currentSupplier);
     try {
       return decode(tree, btree.get(r.roots[tree], key));
@@ -256,6 +313,9 @@ public final class PageStore implements AutoCloseable {
   }
 
   public boolean contains(final int tree, final byte[] key) {
+    if (ruledOut(tree, key)) {
+      return false;
+    }
     final Roots r = readers.enterShort(currentSupplier);
     try {
       return btree.contains(r.roots[tree], key);
@@ -270,7 +330,7 @@ public final class PageStore implements AutoCloseable {
     try {
       final long root = r.roots[tree];
       for (int i = 0; i < out.length; i++) {
-        out[i] = decode(tree, btree.get(root, keys.get(i)));
+        out[i] = ruledOut(tree, keys.get(i)) ? null : decode(tree, btree.get(root, keys.get(i)));
       }
     } finally {
       readers.exitShort(r);
@@ -297,11 +357,11 @@ public final class PageStore implements AutoCloseable {
     }
 
     public byte[] get(final int tree, final byte[] key) {
-      return decode(tree, btree.get(roots.roots[tree], key));
+      return ruledOut(tree, key) ? null : decode(tree, btree.get(roots.roots[tree], key));
     }
 
     public boolean contains(final int tree, final byte[] key) {
-      return btree.contains(roots.roots[tree], key);
+      return !ruledOut(tree, key) && btree.contains(roots.roots[tree], key);
     }
 
     public Cursor cursor(final int tree) {
@@ -336,6 +396,17 @@ public final class PageStore implements AutoCloseable {
     @Override
     public MemorySegment stage(final long pid, final int pages) {
       return stage.stage(pid, pages);
+    }
+
+    @Override
+    public void safePoint() {
+      // A large commit (a group of many queued batches, or a merge chunk) writes its pages out as
+      // they fill up instead of holding them all on the heap: at a safe point every staged page
+      // is complete, and until the commit is published nothing reachable points at them.
+      // finishRoot() reads a page that is no longer staged from the file.
+      if (stage.stagedPages() >= STAGE_FLUSH_PAGES) {
+        stage.flush(false);
+      }
     }
 
     @Override
@@ -467,6 +538,13 @@ public final class PageStore implements AutoCloseable {
     try {
       for (int i = 0; i < trees.length; i++) {
         roots[trees[i]] = btree.apply(roots[trees[i]], ops[i], alloc);
+        // before the publish below: a reader that sees the new root sees the bits
+        final BTree.Ops o = ops[i];
+        for (int k = 0; k < o.size(); k++) {
+          if (o.vals()[k] != null) {
+            addToFilter(trees[i], o.keys()[k]);
+          }
+        }
       }
       staging.flush();
     } catch (final RuntimeException e) {
@@ -533,11 +611,16 @@ public final class PageStore implements AutoCloseable {
 
                 @Override
                 public MemorySegment stage(final long pid, final int pages) {
-                  // the built pages go out as they fill up, not all at the end
-                  if (bulkStaging.stagedPages() > 8192) {
-                    bulkStaging.flush();
-                  }
                   return bulkStaging.stage(pid, pages);
+                }
+
+                @Override
+                public void safePoint() {
+                  // the built pages go out as they fill up, not all at the end (only where no
+                  // staged page is still being filled)
+                  if (bulkStaging.stagedPages() >= STAGE_FLUSH_PAGES) {
+                    bulkStaging.flush(false);
+                  }
                 }
 
                 @Override
@@ -548,6 +631,7 @@ public final class PageStore implements AutoCloseable {
     }
 
     public void put(final byte[] key, final byte[] value) {
+      addToFilter(tree, key); // before the commit publishes it
       builder.add(key, encoded[tree] ? ValueCodec.encode(value) : value);
     }
 

@@ -50,6 +50,13 @@ public final class BTree {
 
     /** A page built in this write and not written to the file yet, or null. */
     MemorySegment staged(long pid);
+
+    /**
+     * Called where no staged page is still being filled: before a leaf or branch page is begun
+     * (filling a leaf may stage its overflow pages meanwhile). The pages staged so far may be
+     * written out here.
+     */
+    default void safePoint() {}
   }
 
   /** A sorted, de-duplicated batch for one tree. A null value deletes the key. */
@@ -75,6 +82,7 @@ public final class BTree {
     this.maxInline = Integer.getInteger("pagestore.maxInline", (pageSize - Pages.HDR) / 2 - 64);
     final int ps = pageSize;
     this.leafBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
+    this.writeBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
   }
 
   public PageFile file() {
@@ -96,6 +104,8 @@ public final class BTree {
       !"false".equals(System.getProperty("pagestore.preadLeaves"));
   private final long[] heights = new long[256]; // root << 8 | height, racy but self-checking
   private final ThreadLocal<MemorySegment> leafBuf;
+  // the leaf a writer rewrites, read with pread: a mmap fault would read ahead pages it never needs
+  private final ThreadLocal<MemorySegment> writeBuf;
 
   private int height(final long root) {
     final int slot = (int) (root ^ (root >>> 17)) & 255;
@@ -254,7 +264,7 @@ public final class BTree {
     }
     final Writer w = new Writer(alloc);
     final List<Node> res =
-        root == 0 ? w.applyLeaf(0, ops, 0, ops.size()) : w.applyNode(root, ops, 0, ops.size());
+        root == 0 ? w.applyLeaf(0, null, 0, ops, 0, ops.size()) : w.applyNode(root, ops, 0, ops.size());
     if (res.size() == 1 && res.get(0).pid == root) {
       return root;
     }
@@ -642,9 +652,19 @@ public final class BTree {
     }
 
     List<Node> applyNode(final long pid, final Ops ops, final int lo, final int hi) {
+      if (PREAD_LEAVES) {
+        // one leaf is rewritten at a time, so one buffer serves them all
+        final MemorySegment b = writeBuf.get();
+        file.read(pid, b, pageSize);
+        return b.get(BYTE, 0) == BRANCH
+            ? applyBranch(pid, ops, lo, hi)
+            : applyLeaf(pid, b, 0, ops, lo, hi);
+      }
       final MemorySegment s = file.segment(pid);
       final long p = file.offset(pid);
-      return s.get(BYTE, p) == BRANCH ? applyBranch(pid, ops, lo, hi) : applyLeaf(pid, ops, lo, hi);
+      return s.get(BYTE, p) == BRANCH
+          ? applyBranch(pid, ops, lo, hi)
+          : applyLeaf(pid, s, p, ops, lo, hi);
     }
 
     // plan of a leaf rewrite: runs of existing entries and new entries
@@ -666,12 +686,11 @@ public final class BTree {
      * Rewrites a leaf by copying the runs of unchanged cells with one copy each. Falls back to the
      * general path when the result does not fit in one page.
      */
-    List<Node> applyLeaf(final long pid, final Ops ops, final int lo, final int hi) {
+    List<Node> applyLeaf(
+        final long pid, final MemorySegment s, final long p, final Ops ops, final int lo, final int hi) {
       if (pid == 0) {
-        return applyLeafGeneral(pid, ops, lo, hi);
+        return applyLeafGeneral(pid, s, p, ops, lo, hi);
       }
-      final MemorySegment s = file.segment(pid);
-      final long p = file.offset(pid);
       final int cnt = Pages.count(s, p);
       final int pl = Pages.prefixLen(s, p);
       final byte[][] keys = ops.keys();
@@ -717,7 +736,7 @@ public final class BTree {
             changed = true;
             if (pl > 0 && Pages.comparePrefix(k, s, p, pl) != 0) {
               // a new key outside the page prefix: the page needs a shorter one
-              return applyLeafGeneral(pid, ops, lo, hi);
+              return applyLeafGeneral(pid, s, p, ops, lo, hi);
             }
             plan(-1 - j, 0);
             bytes += LEAF_SLOT + k.length - pl + 4 + newCellValueBytes(v.length);
@@ -732,7 +751,7 @@ public final class BTree {
         bytes += runBytes(s, p, i, cnt);
       }
       if (bytes > pageSize - HDR || bytes == pl) {
-        return applyLeafGeneral(pid, ops, lo, hi);
+        return applyLeafGeneral(pid, s, p, ops, lo, hi);
       }
       // free the overflow runs of the replaced and deleted entries
       i = 0;
@@ -750,6 +769,7 @@ public final class BTree {
           i = -pos - 1;
         }
       }
+      alloc.safePoint();
       final long npid = alloc.allocate(1);
       final MemorySegment d = alloc.stage(npid, 1);
       final long q = 0;
@@ -843,15 +863,9 @@ public final class BTree {
       return cell;
     }
 
-    List<Node> applyLeafGeneral(final long pid, final Ops ops, final int lo, final int hi) {
-      MemorySegment s = null;
-      long p = 0;
-      int cnt = 0;
-      if (pid != 0) {
-        s = file.segment(pid);
-        p = file.offset(pid);
-        cnt = Pages.count(s, p);
-      }
+    List<Node> applyLeafGeneral(
+        final long pid, final MemorySegment s, final long p, final Ops ops, final int lo, final int hi) {
+      final int cnt = pid != 0 ? Pages.count(s, p) : 0;
       final byte[][] keys = ops.keys();
       final byte[][] vals = ops.vals();
       final LeafBuf b = leaf;
@@ -988,6 +1002,7 @@ public final class BTree {
     }
 
     long writeLeaf(final LeafBuf b, final int from, final int to) {
+      alloc.safePoint();
       final long pid = alloc.allocate(1);
       final MemorySegment s = alloc.stage(pid, 1);
       final long p = 0;
@@ -1062,6 +1077,7 @@ public final class BTree {
       }
       if (oneToOne) {
         // same separators: copy the page and patch the child pointers
+        alloc.safePoint();
         final long npid = alloc.allocate(1);
         final MemorySegment d = alloc.stage(npid, 1);
         final long q = 0;
@@ -1163,6 +1179,7 @@ public final class BTree {
     }
 
     long writeBranch(final List<Node> entries, final int from, final int to) {
+      alloc.safePoint();
       final long pid = alloc.allocate(1);
       final MemorySegment s = alloc.stage(pid, 1);
       final long p = 0;

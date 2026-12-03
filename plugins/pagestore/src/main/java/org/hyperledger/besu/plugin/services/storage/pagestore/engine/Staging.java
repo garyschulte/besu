@@ -111,6 +111,16 @@ final class Staging {
 
   /** Writes every staged page to the file, contiguous ones together, and starts over. */
   void flush() {
+    flush(true);
+  }
+
+  /**
+   * Writes every staged page out. With reuse, the buffers serve the next pages: only once the
+   * operation that staged them is over, as it may still hold slices of its staged pages. A flush in
+   * the middle of an operation passes false: the buffers are let go, and slices still in use keep
+   * them alive.
+   */
+  void flush(final boolean reuse) {
     if (count == 0) {
       return;
     }
@@ -138,10 +148,14 @@ final class Staging {
       file.write(pids[first], buffers.get(bufferOf[first]), offsetOf[first], nextOff - offsetOf[first]);
       i = j;
     }
-    // drop the oversized buffers, keep the regular ones for the next commit
-    buffers.removeIf(b -> b.length != BUFFER_BYTES);
-    if (buffers.size() > 16) {
-      buffers.subList(16, buffers.size()).clear();
+    if (reuse) {
+      // drop the oversized buffers, keep the regular ones for the next commit
+      buffers.removeIf(b -> b.length != BUFFER_BYTES);
+      if (buffers.size() > 16) {
+        buffers.subList(16, buffers.size()).clear();
+      }
+    } else {
+      buffers.clear();
     }
     count = 0;
     stagedPages = 0;

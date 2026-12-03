@@ -108,3 +108,11 @@ tasks.register('bench', JavaExec) {
     args = project.property('benchArgs').toString().split(' ').toList()
   }
 }
+
+// tiny staging limit in tests: commits then write pages out mid-apply, which the model test covers
+tasks.named('test') {
+  systemProperty 'pagestore.stageFlushPages', '16'
+  // key filters on every test tree, small enough to give false positives as well
+  systemProperty 'pagestore.filterTrees', '01,02,03'
+  systemProperty 'pagestore.filterKeys', '2000'
+}
