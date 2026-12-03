@@ -23,10 +23,10 @@ import java.util.Arrays;
  * LZ4 block format, in plain Java. Unaligned loads go through VarHandle byte array views, which the
  * JIT turns into single loads; there is no Unsafe and no native code.
  *
- * <p>The block format: sequences of a token (literal length in the high nibble, match length - 4
- * in the low one, 15 meaning more bytes follow, each 255 meaning more again), the literals, a
- * 2-byte little endian offset and the extra match length bytes. The last sequence has literals
- * only. Matches end at least 5 bytes before the end, and none starts in the last 12.
+ * <p>The block format: sequences of a token (literal length in the high nibble, match length - 4 in
+ * the low one, 15 meaning more bytes follow, each 255 meaning more again), the literals, a 2-byte
+ * little endian offset and the extra match length bytes. The last sequence has literals only.
+ * Matches end at least 5 bytes before the end, and none starts in the last 12.
  */
 public final class Lz4 {
   private Lz4() {}
@@ -44,7 +44,8 @@ public final class Lz4 {
   private static final int SKIP_TRIGGER = 6;
 
   // per thread: compressing never allocates beyond its output
-  private static final ThreadLocal<int[]> TABLES = ThreadLocal.withInitial(() -> new int[1 << HASH_LOG]);
+  private static final ThreadLocal<int[]> TABLES =
+      ThreadLocal.withInitial(() -> new int[1 << HASH_LOG]);
 
   /** Worst case size of the compressed form of n bytes. */
   public static int maxCompressedLength(final int n) {
@@ -59,7 +60,8 @@ public final class Lz4 {
    * Compresses src[0, srcLen) into dst from dstOff. Returns the number of bytes written. dst must
    * have room for maxCompressedLength(srcLen).
    */
-  public static int compress(final byte[] src, final int srcLen, final byte[] dst, final int dstOff) {
+  public static int compress(
+      final byte[] src, final int srcLen, final byte[] dst, final int dstOff) {
     int op = dstOff;
     int anchor = 0;
     if (srcLen >= MF_LIMIT + 1) {

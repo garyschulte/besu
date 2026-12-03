@@ -51,8 +51,12 @@ public final class Pages {
   public static final int LEAF_SLOT = 8;
   public static final int BRANCH_SLOT = 16;
   public static final int OVERFLOW_BIT = 0x8000_0000;
-  /** With OVERFLOW_BIT: the bytes past the last full overflow page follow the page id in the cell. */
+
+  /**
+   * With OVERFLOW_BIT: the bytes past the last full overflow page follow the page id in the cell.
+   */
   public static final int TAIL_BIT = 0x4000_0000;
+
   public static final int LEN_MASK = 0x3FFF_FFFF;
   public static final int MAX_KEY = 1024;
 
@@ -248,7 +252,8 @@ public final class Pages {
   }
 
   /** Index of the child to descend into for the key: -1 for the leftmost child. */
-  static int branchSearch(final MemorySegment s, final long p, final byte[] key, final int keyHead) {
+  static int branchSearch(
+      final MemorySegment s, final long p, final byte[] key, final int keyHead) {
     int lo = 0;
     int hi = count(s, p) - 1;
     // find the last separator <= key

@@ -16,7 +16,6 @@ package org.hyperledger.besu.plugin.services.storage.pagestore;
 
 import org.hyperledger.besu.plugin.services.exception.StorageException;
 import org.hyperledger.besu.plugin.services.storage.SegmentIdentifier;
-import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorage;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorageTransaction;
 import org.hyperledger.besu.plugin.services.storage.SnappableKeyValueStorage;
 import org.hyperledger.besu.plugin.services.storage.SnappedKeyValueStorage;
@@ -75,7 +74,8 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
 
   /**
    * Bytecode is keyed by its hash, so it is written once and never changes, and Besu caches it in
-   * memory: compressing it costs little and saves the most space with tens of millions of contracts.
+   * memory: compressing it costs little and saves the most space with tens of millions of
+   * contracts.
    */
   private static boolean isCode(final SegmentIdentifier s) {
     return "CODE_STORAGE".equals(s.getName());
@@ -129,8 +129,8 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
   }
 
   @Override
-  public Optional<NearestKeyValue> getNearestAfter(
-      final SegmentIdentifier segment, final Bytes key) throws StorageException {
+  public Optional<NearestKeyValue> getNearestAfter(final SegmentIdentifier segment, final Bytes key)
+      throws StorageException {
     try (PageStore.View v = store.view()) {
       return nearest(v.cursor(tree(segment)).seekGE(key.toArrayUnsafe()));
     }
@@ -206,7 +206,8 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
       final byte[] startKey,
       final byte[] endKey,
       final boolean withValues) {
-    final Cursor c = startKey == null ? view.cursor(tree).first() : view.cursor(tree).seekGE(startKey);
+    final Cursor c =
+        startKey == null ? view.cursor(tree).first() : view.cursor(tree).seekGE(startKey);
     final Runnable release = ownsView ? view::close : () -> {};
     final Spliterator<Pair<byte[], byte[]>> split =
         new Spliterators.AbstractSpliterator<>(
@@ -214,7 +215,8 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
           boolean done;
 
           @Override
-          public boolean tryAdvance(final java.util.function.Consumer<? super Pair<byte[], byte[]>> action) {
+          public boolean tryAdvance(
+              final java.util.function.Consumer<? super Pair<byte[], byte[]>> action) {
             if (done) {
               return false;
             }

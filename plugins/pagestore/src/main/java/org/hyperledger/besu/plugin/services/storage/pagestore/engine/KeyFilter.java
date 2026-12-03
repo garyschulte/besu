@@ -70,7 +70,9 @@ final class KeyFilter {
       }
     }
     java.nio.file.Files.move(
-        tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        tmp,
+        file,
+        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
         java.nio.file.StandardCopyOption.ATOMIC_MOVE);
   }
 

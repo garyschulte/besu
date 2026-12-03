@@ -21,11 +21,11 @@ import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Page
 import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.INT;
 import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LEAF;
 import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LEAF_SLOT;
-import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LONG;
 import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LEN_MASK;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.LONG;
 import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.OVERFLOW_BIT;
-import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.TAIL_BIT;
 import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.SHORT;
+import static org.hyperledger.besu.plugin.services.storage.pagestore.engine.Pages.TAIL_BIT;
 
 import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
@@ -81,8 +81,10 @@ public final class BTree {
     // entries with the longest keys.
     this.maxInline = Integer.getInteger("pagestore.maxInline", (pageSize - Pages.HDR) / 2 - 64);
     final int ps = pageSize;
-    this.leafBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
-    this.writeBuf = ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
+    this.leafBuf =
+        ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
+    this.writeBuf =
+        ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
     this.branches = BranchCache.create(Long.getLong("pagestore.branchCacheMB", 1024) << 20, ps);
   }
 
@@ -94,8 +96,8 @@ public final class BTree {
   }
 
   /**
-   * The branch page pid as a segment at offset 0 (a cached copy, cached now if need be), or null
-   * if pid is not a branch page.
+   * The branch page pid as a segment at offset 0 (a cached copy, cached now if need be), or null if
+   * pid is not a branch page.
    */
   private MemorySegment branchPage(final long pid) {
     final BranchCache c = branches;
@@ -157,8 +159,10 @@ public final class BTree {
     return h;
   }
 
-  /** The leaf page pid, read with pread into this thread's buffer (offset 0), or null if it is
-   * not a leaf after all. */
+  /**
+   * The leaf page pid, read with pread into this thread's buffer (offset 0), or null if it is not a
+   * leaf after all.
+   */
   private MemorySegment readLeaf(final long pid) {
     final MemorySegment b = leafBuf.get();
     file.read(pid, b, pageSize);
@@ -305,7 +309,9 @@ public final class BTree {
     }
     final Writer w = new Writer(alloc);
     final List<Node> res =
-        root == 0 ? w.applyLeaf(0, null, 0, ops, 0, ops.size()) : w.applyNode(root, ops, 0, ops.size());
+        root == 0
+            ? w.applyLeaf(0, null, 0, ops, 0, ops.size())
+            : w.applyNode(root, ops, 0, ops.size());
     if (res.size() == 1 && res.get(0).pid == root) {
       return root;
     }
@@ -350,7 +356,8 @@ public final class BTree {
 
     @Override
     public String toString() {
-      final double leafFill = leafPages == 0 ? 0 : leafUsedBytes / (double) (leafPages * pageSizeHint);
+      final double leafFill =
+          leafPages == 0 ? 0 : leafUsedBytes / (double) (leafPages * pageSizeHint);
       final double branchFill =
           branchPages == 0 ? 0 : branchUsedBytes / (double) (branchPages * pageSizeHint);
       final double ovfFill =
@@ -653,7 +660,10 @@ public final class BTree {
     }
 
     int sizeOf(final int i) {
-      return LEAF_SLOT + keys[i].length + 4 + (kind[i] == OVERFLOW ? cellValueBytes(vinfo[i]) : vlen[i]);
+      return LEAF_SLOT
+          + keys[i].length
+          + 4
+          + (kind[i] == OVERFLOW ? cellValueBytes(vinfo[i]) : vlen[i]);
     }
 
     /** Writes the cell value part of entry i at vi (just past where the value info goes). */
@@ -728,7 +738,12 @@ public final class BTree {
      * general path when the result does not fit in one page.
      */
     List<Node> applyLeaf(
-        final long pid, final MemorySegment s, final long p, final Ops ops, final int lo, final int hi) {
+        final long pid,
+        final MemorySegment s,
+        final long p,
+        final Ops ops,
+        final int lo,
+        final int hi) {
       if (pid == 0) {
         return applyLeafGeneral(pid, s, p, ops, lo, hi);
       }
@@ -800,8 +815,7 @@ public final class BTree {
         final int pos = Pages.leafSearchFrom(s, p, keys[j], i, cnt);
         if (pos >= 0) {
           final long slot = Pages.leafSlot(p, pos);
-          final long cell =
-              p + (s.get(SHORT, slot) & 0xFFFF) + (s.get(SHORT, slot + 2) & 0xFFFF);
+          final long cell = p + (s.get(SHORT, slot) & 0xFFFF) + (s.get(SHORT, slot + 2) & 0xFFFF);
           final int info = s.get(INT, cell);
           // overflow values are never kept as "same": a found one is replaced or deleted
           freeOverflow(s, cell, info);
@@ -830,7 +844,8 @@ public final class BTree {
           final int len = top - bottom;
           cell -= len;
           MemorySegment.copy(s, p + bottom, d, q + cell, len);
-          MemorySegment.copy(s, Pages.leafSlot(p, a), d, Pages.leafSlot(q, n), (long) (b - a) * LEAF_SLOT);
+          MemorySegment.copy(
+              s, Pages.leafSlot(p, a), d, Pages.leafSlot(q, n), (long) (b - a) * LEAF_SLOT);
           final int delta = cell - bottom;
           for (int x = 0; x < b - a; x++) {
             final long slot = Pages.leafSlot(q, n + x);
@@ -905,7 +920,12 @@ public final class BTree {
     }
 
     List<Node> applyLeafGeneral(
-        final long pid, final MemorySegment s, final long p, final Ops ops, final int lo, final int hi) {
+        final long pid,
+        final MemorySegment s,
+        final long p,
+        final Ops ops,
+        final int lo,
+        final int hi) {
       final int cnt = pid != 0 ? Pages.count(s, p) : 0;
       final byte[][] keys = ops.keys();
       final byte[][] vals = ops.vals();
@@ -948,7 +968,8 @@ public final class BTree {
             changed = true;
           } else if ((info & OVERFLOW_BIT) == 0
               && info == v.length
-              && MemorySegment.mismatch(s, cell + 4, cell + 4 + info, MemorySegment.ofArray(v), 0, v.length)
+              && MemorySegment.mismatch(
+                      s, cell + 4, cell + 4 + info, MemorySegment.ofArray(v), 0, v.length)
                   == -1) {
             // same value: keep the cell
             b.addExisting(s, p, i);
@@ -995,8 +1016,7 @@ public final class BTree {
       }
       // mostly new entries, as in a bulk load into a key range: pages full, as the builder makes
       // them; otherwise split evenly, leaving room for the inserts to come
-      final long target =
-          b.newCount * 4L >= b.size ? Long.MAX_VALUE : (total + pages - 1) / pages;
+      final long target = b.newCount * 4L >= b.size ? Long.MAX_VALUE : (total + pages - 1) / pages;
       final List<Node> out = new ArrayList<>(pages + 1);
       for (int start = 0; start < b.size; ) {
         final int end = fill(b, start, cap, target);
@@ -1061,8 +1081,7 @@ public final class BTree {
       for (int i = from; i < to; i++) {
         final byte[] k = b.keys[i];
         final int slen = k.length - pl;
-        final int vsize =
-            b.kind[i] == LeafBuf.OVERFLOW ? cellValueBytes(b.vinfo[i]) : b.vlen[i];
+        final int vsize = b.kind[i] == LeafBuf.OVERFLOW ? cellValueBytes(b.vinfo[i]) : b.vlen[i];
         cell -= slen + 4 + vsize;
         final long c = p + cell;
         MemorySegment.copy(k, pl, s, BYTE, c, slen);
@@ -1207,7 +1226,8 @@ public final class BTree {
         final int sz = BRANCH_SLOT + entries.get(i).sep.length;
         if (cur > 0 && (cur + sz > cap || cur >= target)) {
           // entry i starts the next page, its separator goes up
-          out.add(new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, i)));
+          out.add(
+              new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, i)));
           start = i;
           cur = 0;
           continue;
@@ -1215,7 +1235,9 @@ public final class BTree {
         cur += sz;
       }
       out.add(
-          new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, entries.size())));
+          new Node(
+              start == 0 ? null : entries.get(start).sep,
+              writeBranch(entries, start, entries.size())));
       return out;
     }
 

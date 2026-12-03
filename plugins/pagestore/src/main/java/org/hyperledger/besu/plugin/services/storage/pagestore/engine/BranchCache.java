@@ -20,9 +20,9 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 
 /**
- * Copies of branch pages on the heap, for point reads: a descent through the mapping touches a
- * few cache lines on each of several pages spread over a mapping much larger than memory, and pays
- * TLB misses and minor faults for them (the kernel unmaps file pages it reclaims).
+ * Copies of branch pages on the heap, for point reads: a descent through the mapping touches a few
+ * cache lines on each of several pages spread over a mapping much larger than memory, and pays TLB
+ * misses and minor faults for them (the kernel unmaps file pages it reclaims).
  *
  * <p>Direct mapped by page id. A page's contents never change while any reader can reach it (copy
  * on write); a page id is only rewritten after the free space hands it out again, which {@link

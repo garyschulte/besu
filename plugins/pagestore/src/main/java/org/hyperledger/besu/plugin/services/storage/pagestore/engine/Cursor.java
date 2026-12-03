@@ -21,8 +21,8 @@ import java.lang.foreign.MemorySegment;
 
 /**
  * A position in one version of a tree. The caller keeps that version pinned while it uses the
- * cursor. For a branch level the index is the child index (-1 for the leftmost child), for the
- * leaf level the entry index.
+ * cursor. For a branch level the index is the child index (-1 for the leftmost child), for the leaf
+ * level the entry index.
  */
 public final class Cursor {
   private final BTree tree;

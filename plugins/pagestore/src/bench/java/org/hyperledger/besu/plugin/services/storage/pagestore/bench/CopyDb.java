@@ -124,13 +124,16 @@ public class CopyDb {
         }
         final long s0 = System.nanoTime();
         final long n =
-            mode.equals("copy") ? copy(from, handle, to, segment) : verify(from, handle, to, segment);
+            mode.equals("copy")
+                ? copy(from, handle, to, segment)
+                : verify(from, handle, to, segment);
         total += n;
         System.out.printf(
             "%s %-28s %,15d entries %8.1fs%n",
             mode, segment.getName(), n, (System.nanoTime() - s0) / 1e9);
       }
-      System.out.printf("%s done: %,d entries in %.1fs%n", mode, total, (System.nanoTime() - t0) / 1e9);
+      System.out.printf(
+          "%s done: %,d entries in %.1fs%n", mode, total, (System.nanoTime() - t0) / 1e9);
       if (Boolean.getBoolean("copydb.analyze")) {
         System.out.println(to.store().analyze());
       }
@@ -237,14 +240,19 @@ public class CopyDb {
       final RocksDB from,
       final ColumnFamilyHandle handle,
       final PageStoreKeyValueStorage to,
-      final SegmentIdentifier segment) throws Exception {
+      final SegmentIdentifier segment)
+      throws Exception {
     final int threads = Integer.getInteger("copydb.threads", 0);
     if (threads > 0) {
       return copyParallel(from, handle, to, segment, threads);
     }
     long n = 0;
     final SortedWriter w = to.startSortedWriter(segment);
-    try (ReadOptions ro = new ReadOptions().setFillCache(false).setVerifyChecksums(false).setReadaheadSize(8L << 20);
+    try (ReadOptions ro =
+            new ReadOptions()
+                .setFillCache(false)
+                .setVerifyChecksums(false)
+                .setReadaheadSize(8L << 20);
         RocksIterator it = from.newIterator(handle, ro)) {
       for (it.seekToFirst(); it.isValid(); it.next()) {
         w.put(it.key(), it.value());
@@ -342,7 +350,11 @@ public class CopyDb {
       final PageStoreKeyValueStorage to,
       final SegmentIdentifier segment) {
     long n = 0;
-    try (ReadOptions ro = new ReadOptions().setFillCache(false).setVerifyChecksums(false).setReadaheadSize(8L << 20);
+    try (ReadOptions ro =
+            new ReadOptions()
+                .setFillCache(false)
+                .setVerifyChecksums(false)
+                .setReadaheadSize(8L << 20);
         RocksIterator ia = from.newIterator(handle, ro);
         Stream<Pair<byte[], byte[]>> b = to.stream(segment)) {
       final Iterator<Pair<byte[], byte[]>> ib = b.iterator();

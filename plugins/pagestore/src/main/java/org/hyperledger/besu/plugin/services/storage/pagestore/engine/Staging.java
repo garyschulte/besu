@@ -145,7 +145,8 @@ final class Staging {
         nextOff += pagesOf[r] * pageSize;
         j++;
       }
-      file.write(pids[first], buffers.get(bufferOf[first]), offsetOf[first], nextOff - offsetOf[first]);
+      file.write(
+          pids[first], buffers.get(bufferOf[first]), offsetOf[first], nextOff - offsetOf[first]);
       i = j;
     }
     if (reuse) {

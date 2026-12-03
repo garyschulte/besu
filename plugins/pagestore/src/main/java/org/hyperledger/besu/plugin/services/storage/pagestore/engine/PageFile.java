@@ -448,7 +448,8 @@ public final class PageFile implements AutoCloseable {
   }
 
   private void syncDirectory() {
-    try (FileChannel d = FileChannel.open(base.toAbsolutePath().getParent(), StandardOpenOption.READ)) {
+    try (FileChannel d =
+        FileChannel.open(base.toAbsolutePath().getParent(), StandardOpenOption.READ)) {
       d.force(true);
     } catch (final IOException e) {
       // not supported everywhere; the chunk files themselves are synced

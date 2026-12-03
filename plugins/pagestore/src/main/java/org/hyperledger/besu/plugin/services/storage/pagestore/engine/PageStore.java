@@ -40,9 +40,9 @@ import org.slf4j.LoggerFactory;
  * A set of named copy-on-write B+trees in one page file, committed atomically together.
  *
  * <p>Durability: each commit is appended to a logical WAL (fsync optional) and applied to the trees
- * in the mapping. A checkpoint makes the pages durable (msync) and then writes one of two alternating
- * meta pages, after which older WAL files go. On open the newest valid meta page is loaded and the
- * WAL replayed on top of it.
+ * in the mapping. A checkpoint makes the pages durable (msync) and then writes one of two
+ * alternating meta pages, after which older WAL files go. On open the newest valid meta page is
+ * loaded and the WAL replayed on top of it.
  */
 public final class PageStore implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(PageStore.class);
@@ -114,6 +114,7 @@ public final class PageStore implements AutoCloseable {
       this.batch = batch;
     }
   }
+
   private long checkpointSeq;
   // checkpoints captured in this process: the epoch of frees. Guarded by the free lock.
   private long captured;
@@ -167,7 +168,10 @@ public final class PageStore implements AutoCloseable {
     } else {
       if (meta.pageSize != config.pageSize()) {
         throw new IllegalStateException(
-            "database page size " + meta.pageSize + " differs from configured " + config.pageSize());
+            "database page size "
+                + meta.pageSize
+                + " differs from configured "
+                + config.pageSize());
       }
       treeIds = new ArrayList<>(meta.treeIds);
       encoded = meta.encoded.clone();
@@ -189,8 +193,7 @@ public final class PageStore implements AutoCloseable {
         r = Arrays.copyOf(r, r.length + 1);
         // a tree's encoding is fixed when it is created, whatever later opens ask for
         encoded = Arrays.copyOf(encoded, encoded.length + 1);
-        encoded[encoded.length - 1] =
-            compressedTrees.stream().anyMatch(c -> Arrays.equals(c, id));
+        encoded[encoded.length - 1] = compressedTrees.stream().anyMatch(c -> Arrays.equals(c, id));
       }
     }
     current = new Roots(current.version, r);
@@ -270,7 +273,8 @@ public final class PageStore implements AutoCloseable {
   }
 
   private Path filterFile(final int tree) {
-    return dir.resolve("keyfilter-" + java.util.HexFormat.of().formatHex(treeIds.get(tree)) + ".bin");
+    return dir.resolve(
+        "keyfilter-" + java.util.HexFormat.of().formatHex(treeIds.get(tree)) + ".bin");
   }
 
   /** Saves the ready key filters as of the current version; under the write lock, at close. */
@@ -298,7 +302,8 @@ public final class PageStore implements AutoCloseable {
   private final java.util.concurrent.atomic.LongAdder[] reads = newReadCounters();
 
   private static java.util.concurrent.atomic.LongAdder[] newReadCounters() {
-    final java.util.concurrent.atomic.LongAdder[] a = new java.util.concurrent.atomic.LongAdder[TREE_SLOTS * 3];
+    final java.util.concurrent.atomic.LongAdder[] a =
+        new java.util.concurrent.atomic.LongAdder[TREE_SLOTS * 3];
     for (int i = 0; i < a.length; i++) {
       a[i] = new java.util.concurrent.atomic.LongAdder();
     }
@@ -461,7 +466,9 @@ public final class PageStore implements AutoCloseable {
     }
 
     public byte[] get(final int tree, final byte[] key) {
-      return ruledOut(tree, key) ? null : counted(tree, decode(tree, btree.get(roots.roots[tree], key)));
+      return ruledOut(tree, key)
+          ? null
+          : counted(tree, decode(tree, btree.get(roots.roots[tree], key)));
     }
 
     public boolean contains(final int tree, final byte[] key) {
@@ -841,8 +848,8 @@ public final class PageStore implements AutoCloseable {
   }
 
   /**
-   * Captures a checkpoint of everything published so far and returns the background work that
-   * makes it durable. Under the write lock.
+   * Captures a checkpoint of everything published so far and returns the background work that makes
+   * it durable. Under the write lock.
    */
   private java.util.concurrent.Future<?> captureCheckpoint() {
     awaitInflight();
@@ -1165,7 +1172,9 @@ public final class PageStore implements AutoCloseable {
       for (int t = 0; t < treeIds.size(); t++) {
         final BTree.TreeStats st = btree.analyze(v.roots.roots[t]);
         if (st.entries > 0) {
-          sb.append(String.format("  tree %-28s %s%s%n", treeName(treeIds.get(t)), st, encoded[t] ? " [lz4]" : ""));
+          sb.append(
+              String.format(
+                  "  tree %-28s %s%s%n", treeName(treeIds.get(t)), st, encoded[t] ? " [lz4]" : ""));
         }
       }
     }

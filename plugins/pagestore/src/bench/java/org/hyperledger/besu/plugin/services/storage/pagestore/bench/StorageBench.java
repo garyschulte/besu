@@ -309,7 +309,8 @@ public class StorageBench {
     tx.commit();
     written += inTx;
     final double secs = (System.nanoTime() - t0) / 1e9;
-    System.out.printf("LOAD done: %,d entries in %.1fs (%,.0f puts/s)%n", written, secs, written / secs);
+    System.out.printf(
+        "LOAD done: %,d entries in %.1fs (%,.0f puts/s)%n", written, secs, written / secs);
   }
 
   static void progress(final String what, final long n, final long t0) {
@@ -337,7 +338,10 @@ public class StorageBench {
   }
 
   static Result timed(
-      final String name, final int threads, final double seconds, final java.util.function.Supplier<Op> opFactory)
+      final String name,
+      final int threads,
+      final double seconds,
+      final java.util.function.Supplier<Op> opFactory)
       throws InterruptedException {
     // warmup
     runThreads(threads, Math.min(3.0, seconds / 3), opFactory, null);
@@ -417,12 +421,7 @@ public class StorageBench {
   static void report(final String engine, final Result r) {
     System.out.printf(
         "RESULT engine=%s workload=%s ops/s=%,.0f p50=%.2fus p99=%.2fus p99.9=%.2fus%n",
-        engine,
-        r.name,
-        r.opsPerSec(),
-        r.pct(0.5) / 1e3,
-        r.pct(0.99) / 1e3,
-        r.pct(0.999) / 1e3);
+        engine, r.name, r.opsPerSec(), r.pct(0.5) / 1e3, r.pct(0.99) / 1e3, r.pct(0.999) / 1e3);
   }
 
   static byte[] randomExistingSlot(final Dataset d, final SplittableRandom r) {
@@ -488,7 +487,8 @@ public class StorageBench {
               "get-account(1t)",
               1,
               secs,
-              () -> r -> bh.consume(db.get(ACCOUNT_INFO_STATE, accountKey(r.nextLong(d.accounts))))));
+              () ->
+                  r -> bh.consume(db.get(ACCOUNT_INFO_STATE, accountKey(r.nextLong(d.accounts))))));
     }
     if (wl.contains("get-trie")) {
       report(
@@ -670,7 +670,10 @@ public class StorageBench {
           tx.put(ACCOUNT_STORAGE_STORAGE, touched.get(r.nextInt(touched.size())), slotValue(r));
         } else if (kind < 9) {
           final int c = d.contractOfSlot(r.nextLong(d.totalSlots()));
-          tx.put(ACCOUNT_STORAGE_STORAGE, slotKey(Dataset.contractAccount(c), nextNew++), slotValue(r));
+          tx.put(
+              ACCOUNT_STORAGE_STORAGE,
+              slotKey(Dataset.contractAccount(c), nextNew++),
+              slotValue(r));
         } else {
           tx.remove(ACCOUNT_STORAGE_STORAGE, touched.get(r.nextInt(touched.size())));
         }
@@ -679,7 +682,10 @@ public class StorageBench {
         tx.put(ACCOUNT_INFO_STATE, accts.get(i), accountValue(r));
       }
       for (int i = 0; i < slotWrites * 2; i++) {
-        tx.put(TRIE_BRANCH_STORAGE, accountTrieNodeKey(r.nextLong(d.accountTrieNodes)), value(r, 100, 532));
+        tx.put(
+            TRIE_BRANCH_STORAGE,
+            accountTrieNodeKey(r.nextLong(d.accountTrieNodes)),
+            value(r, 100, 532));
       }
       final byte[] trieLogKey = new byte[32];
       fillHash(trieLogKey, 0, 1_000_000_000L + b);
@@ -783,7 +789,9 @@ public class StorageBench {
       try (InputStream in = Files.newInputStream(params)) {
         p.load(in);
       }
-      d = new Dataset(Long.parseLong(p.getProperty("accounts")), Long.parseLong(p.getProperty("slots")));
+      d =
+          new Dataset(
+              Long.parseLong(p.getProperty("accounts")), Long.parseLong(p.getProperty("slots")));
     }
     if (mode.equals("run") || mode.equals("both")) {
       final long o0 = System.nanoTime();

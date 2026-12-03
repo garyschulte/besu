@@ -182,7 +182,9 @@ final class FreeSpace {
   }
 
   private void promote(
-      final ArrayDeque<Pending> queue, final long completedCheckpoints, final long minReaderVersion) {
+      final ArrayDeque<Pending> queue,
+      final long completedCheckpoints,
+      final long minReaderVersion) {
     while (!queue.isEmpty()) {
       final Pending p = queue.peekFirst();
       if (p.epoch + 2 > completedCheckpoints || p.version > minReaderVersion) {
