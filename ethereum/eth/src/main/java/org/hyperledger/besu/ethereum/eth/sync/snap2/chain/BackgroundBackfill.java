@@ -208,9 +208,12 @@ public final class BackgroundBackfill implements InitialSyncCompletionListener {
     // recorded by a sync that stored the bodies of the latest blocks only
     final Optional<Long> bodiesFrom = blockchain.getBodiesFrom();
     final LongUnaryOperator lowestNeeded = lowestNeeded();
-    final boolean bodiesMissing =
-        bodiesFrom.isPresent()
-            && bodiesFrom.get() > lowestNeeded.applyAsLong(blockchain.getChainHeadBlockNumber());
+    final long lowestNeededNow = lowestNeeded.applyAsLong(blockchain.getChainHeadBlockNumber());
+    final boolean bodiesMissing = bodiesFrom.isPresent() && bodiesFrom.get() > lowestNeededNow;
+    // nothing below the bodies stored, or below those a back-fill stores, is ever there: the
+    // pruner starts above them instead of walking every one of them
+    bodiesFrom.ifPresent(
+        from -> skipUnstoredBlocks(enabled ? Math.min(from, lowestNeededNow) : from));
     if (bodiesMissing && !enabled) {
       LOG.info(
           "SNAP2 back-fill disabled, the bodies and receipts below block {} are not downloaded",
@@ -233,6 +236,15 @@ public final class BackgroundBackfill implements InitialSyncCompletionListener {
       throw e;
     }
     return true;
+  }
+
+  private void skipUnstoredBlocks(final long lowestStored) {
+    try {
+      chainDataPruner.ifPresent(pruner -> pruner.skipUnstoredBlocks(lowestStored));
+    } catch (final RuntimeException e) {
+      // the pruner then walks the blocks below one by one, as before
+      LOG.warn("Chain pruning mark not moved up to block {}", lowestStored, e);
+    }
   }
 
   // the scheduler runs until the back-fill ends, however it ends

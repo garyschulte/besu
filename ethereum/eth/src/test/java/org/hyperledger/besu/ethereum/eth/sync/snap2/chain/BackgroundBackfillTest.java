@@ -113,6 +113,61 @@ class BackgroundBackfillTest {
   }
 
   @Test
+  void movesThePruningMarkUpToTheLowestBlockItStores() {
+    final ChainDataPruner pruner = mock(ChainDataPruner.class);
+    when(pruner.lowestToBackfill(HEAD)).thenReturn(30L);
+
+    backfill(Optional.of(pruner), true, SETTINGS, this::queuedWorkers).onInitialSyncCompleted();
+
+    verify(pruner).skipUnstoredBlocks(30L);
+  }
+
+  @Test
+  void movesThePruningMarkUpToTheBodiesStoredWhenTurnedOff() {
+    final ChainDataPruner pruner = mock(ChainDataPruner.class);
+    when(pruner.lowestToBackfill(HEAD)).thenReturn(30L);
+
+    backfill(Optional.of(pruner), false, SETTINGS, this::queuedWorkers).onInitialSyncCompleted();
+
+    verify(pruner).skipUnstoredBlocks(BODIES_FROM);
+    assertThat(senders).isEmpty();
+  }
+
+  @Test
+  void movesThePruningMarkUpToTheBodiesStoredOnceEveryNeededBodyIsStored() {
+    // a restart of a node in sync: the sync left bodies from 25, which reach the lowest needed
+    final ChainDataPruner pruner = mock(ChainDataPruner.class);
+    when(pruner.lowestToBackfill(HEAD)).thenReturn(30L);
+    when(blockchain.getBodiesFrom()).thenReturn(Optional.of(25L));
+
+    backfill(Optional.of(pruner), true, SETTINGS, this::queuedWorkers).onInitialSyncCompleted();
+
+    verify(pruner).skipUnstoredBlocks(25L);
+    assertThat(senders).isEmpty();
+  }
+
+  @Test
+  void leavesThePruningMarkWithoutBodiesLeftBySync() {
+    final ChainDataPruner pruner = mock(ChainDataPruner.class);
+    when(blockchain.getBodiesFrom()).thenReturn(Optional.empty());
+
+    backfill(Optional.of(pruner), true, SETTINGS, this::queuedWorkers).onInitialSyncCompleted();
+
+    verify(pruner, never()).skipUnstoredBlocks(anyLong());
+  }
+
+  @Test
+  void startsTheBackfillWhenThePruningMarkCannotMove() {
+    final ChainDataPruner pruner = mock(ChainDataPruner.class);
+    when(pruner.lowestToBackfill(HEAD)).thenReturn(30L);
+    doThrow(new IllegalStateException("storage closed")).when(pruner).skipUnstoredBlocks(anyLong());
+
+    backfill(Optional.of(pruner), true, SETTINGS, this::queuedWorkers).onInitialSyncCompleted();
+
+    assertThat(metricsSystem.getGaugeValue(BLOCKS_REMAINING)).isEqualTo(BODIES_FROM - 30);
+  }
+
+  @Test
   void startsNothingWithoutBodiesLeftBySync() {
     when(blockchain.getBodiesFrom()).thenReturn(Optional.empty());
 
