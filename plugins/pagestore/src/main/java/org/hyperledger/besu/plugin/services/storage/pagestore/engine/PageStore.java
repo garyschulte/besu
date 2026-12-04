@@ -39,10 +39,11 @@ import org.slf4j.LoggerFactory;
 /**
  * A set of named copy-on-write B+trees in one page file, committed atomically together.
  *
- * <p>Durability: each commit is appended to a logical WAL (fsync optional) and applied to the trees
- * in the mapping. A checkpoint makes the pages durable (msync) and then writes one of two
- * alternating meta pages, after which older WAL files go. On open the newest valid meta page is
- * loaded and the WAL replayed on top of it.
+ * <p>Durability: each commit is appended to a logical WAL (fsync optional) and buffered in memory:
+ * sorted runs per tree that reads consult before the pages. A checkpoint applies the buffered
+ * commits to the trees, so a page is rewritten once per checkpoint however many commits changed it,
+ * makes the pages durable and then writes one of two alternating meta pages, after which older WAL
+ * files go. On open the newest valid meta page is loaded and the WAL replayed into the buffer.
  */
 public final class PageStore implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(PageStore.class);
@@ -61,14 +62,36 @@ public final class PageStore implements AutoCloseable {
     }
   }
 
-  /** The roots of every tree at one version. */
+  /**
+   * The state of every tree at one version: its pages (the root) and the committed operations not
+   * in them yet. Immutable.
+   *
+   * <p>The version numbers the states readers see, for the reuse of pages: every new state gets a
+   * higher one. The commit sequence numbers commits, in the write-ahead log too; {@code applied} is
+   * the last commit the roots hold, {@code seq} the last one this state holds.
+   */
   public static final class Roots implements ReaderRegistry.Versioned {
     final long version;
+    final long seq;
+    final long applied;
     final long[] roots;
+    // per tree, null for none: the commits since the last freeze, and those being applied
+    final Runs[] active;
+    final Runs[] frozen;
 
-    Roots(final long version, final long[] roots) {
+    Roots(
+        final long version,
+        final long seq,
+        final long applied,
+        final long[] roots,
+        final Runs[] active,
+        final Runs[] frozen) {
       this.version = version;
+      this.seq = seq;
+      this.applied = applied;
       this.roots = roots;
+      this.active = active;
+      this.frozen = frozen;
     }
 
     @Override
@@ -79,7 +102,45 @@ public final class PageStore implements AutoCloseable {
     public long root(final int tree) {
       return roots[tree];
     }
+
+    /** Whether tree has operations not in its pages. */
+    boolean hasPending(final int tree) {
+      return (tree < active.length && active[tree] != null)
+          || (tree < frozen.length && frozen[tree] != null);
+    }
+
+    /** The buffered value of key: a value, null for a delete, or Runs.MISSING. */
+    byte[] find(final int tree, final byte[] key) {
+      if (tree < active.length && active[tree] != null) {
+        final byte[] v = active[tree].find(key);
+        if (v != Runs.MISSING) {
+          return v;
+        }
+      }
+      if (tree < frozen.length && frozen[tree] != null) {
+        return frozen[tree].find(key);
+      }
+      return Runs.MISSING;
+    }
+
+    /** The buffered runs of tree, newest first. */
+    BTree.Ops[] runs(final int tree) {
+      final Runs a = tree < active.length ? active[tree] : null;
+      final Runs f = tree < frozen.length ? frozen[tree] : null;
+      final int na = a == null ? 0 : a.runCount();
+      final int nf = f == null ? 0 : f.runCount();
+      final BTree.Ops[] out = new BTree.Ops[na + nf];
+      for (int i = 0; i < na; i++) {
+        out[i] = a.run(i);
+      }
+      for (int i = 0; i < nf; i++) {
+        out[na + i] = f.run(i);
+      }
+      return out;
+    }
   }
+
+  private static final Runs[] NO_RUNS = new Runs[0];
 
   private final Path dir;
   private final Config config;
@@ -99,8 +160,16 @@ public final class PageStore implements AutoCloseable {
   private final AtomicBoolean closed = new AtomicBoolean();
 
   private volatile Roots current;
-  // pages of the commit being applied, written to the file before it is published (write lock)
+  // guards the replacement of current: commits, and the publish of an applied buffer
+  private final Object publishLock = new Object();
+  // the last commit's sequence number (write lock)
+  private long lastSeq;
+  // bytes of the buffered commits since the last freeze (write lock)
+  private long activeBytes;
+  // pages of a bulk merge or a clear, written to the file before they are published (write lock)
   private final Staging staging;
+  // pages of an applied buffer (checkpoint thread)
+  private final Staging applyStaging;
   // batches waiting to be committed; the committer holding the write lock applies them together
   private final java.util.concurrent.ConcurrentLinkedQueue<Waiter> commitQueue =
       new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -151,6 +220,7 @@ public final class PageStore implements AutoCloseable {
     this.btree = new BTree(file);
     file.startFlusher(Long.getLong("pagestore.flushMillis", 0));
     this.staging = new Staging(file);
+    this.applyStaging = new Staging(file);
     this.wal = new Wal(dir, config.fsyncWal());
 
     final Meta meta = readMeta();
@@ -164,7 +234,7 @@ public final class PageStore implements AutoCloseable {
       checkpointSeq = 0;
       metaWalSeq = 1;
       olderMetaWalSeq = 1;
-      current = new Roots(0, roots);
+      current = new Roots(0, 0, 0, roots, NO_RUNS, NO_RUNS);
     } else {
       if (meta.pageSize != config.pageSize()) {
         throw new IllegalStateException(
@@ -183,8 +253,9 @@ public final class PageStore implements AutoCloseable {
       lastFreelistPages = meta.freelistPages;
       metaWalSeq = meta.walSeq;
       olderMetaWalSeq = meta.walSeq;
-      current = new Roots(meta.version, meta.roots);
+      current = new Roots(meta.version, meta.version, meta.version, meta.roots, NO_RUNS, NO_RUNS);
     }
+    lastSeq = current.seq;
     // add the trees asked for that do not exist yet
     long[] r = current.roots;
     for (final byte[] id : wantedTrees) {
@@ -196,7 +267,7 @@ public final class PageStore implements AutoCloseable {
         encoded[encoded.length - 1] = compressedTrees.stream().anyMatch(c -> Arrays.equals(c, id));
       }
     }
-    current = new Roots(current.version, r);
+    current = new Roots(current.version, current.seq, current.applied, r, NO_RUNS, NO_RUNS);
     wal.open(Math.max(metaWalSeq, lastWalSeq() + 1));
     replay();
     checkpointSync();
@@ -225,7 +296,7 @@ public final class PageStore implements AutoCloseable {
       if (t < 0) {
         continue;
       }
-      final KeyFilter saved = KeyFilter.load(filterFile(t), current.version);
+      final KeyFilter saved = KeyFilter.load(filterFile(t), current.applied);
       if (saved != null) {
         f[t] = saved;
         LOG.info("key filter for tree {}: loaded, {} MB", hex.trim(), saved.bytes() >> 20);
@@ -244,7 +315,7 @@ public final class PageStore implements AutoCloseable {
                 final long t0 = System.nanoTime();
                 long n = 0;
                 try (v) {
-                  for (final Cursor c = v.cursor(t).first(); c.isValid(); c.next()) {
+                  for (final KeyCursor c = v.cursor(t).first(); c.isValid(); c.next()) {
                     if (closed.get()) {
                       return;
                     }
@@ -277,14 +348,14 @@ public final class PageStore implements AutoCloseable {
         "keyfilter-" + java.util.HexFormat.of().formatHex(treeIds.get(tree)) + ".bin");
   }
 
-  /** Saves the ready key filters as of the current version; under the write lock, at close. */
+  /** Saves the ready key filters as of the last applied commit; at close, with nothing buffered. */
   private void saveFilters() {
     final KeyFilter[] f = filters;
     for (int t = 0; t < f.length; t++) {
       final Path file = filterFile(t);
       try {
         if (f[t] != null && f[t].ready()) {
-          f[t].save(file, current.version);
+          f[t].save(file, current.applied);
         } else {
           java.nio.file.Files.deleteIfExists(file);
         }
@@ -412,7 +483,7 @@ public final class PageStore implements AutoCloseable {
     }
     final Roots r = readers.enterShort(currentSupplier);
     try {
-      return counted(tree, decode(tree, btree.get(r.roots[tree], key)));
+      return counted(tree, read(r, tree, key));
     } finally {
       readers.exitShort(r);
     }
@@ -424,22 +495,35 @@ public final class PageStore implements AutoCloseable {
     }
     final Roots r = readers.enterShort(currentSupplier);
     try {
-      return counted(tree, btree.contains(r.roots[tree], key));
+      return counted(tree, has(r, tree, key));
     } finally {
       readers.exitShort(r);
     }
+  }
+
+  /** The value of key in state r: the buffered one if any, else the tree's; decoded. */
+  private byte[] read(final Roots r, final int tree, final byte[] key) {
+    final byte[] b = r.find(tree, key);
+    if (b != Runs.MISSING) {
+      return b == null ? null : decode(tree, b);
+    }
+    return decode(tree, btree.get(r.roots[tree], key));
+  }
+
+  private boolean has(final Roots r, final int tree, final byte[] key) {
+    final byte[] b = r.find(tree, key);
+    if (b != Runs.MISSING) {
+      return b != null;
+    }
+    return btree.contains(r.roots[tree], key);
   }
 
   public byte[][] multiGet(final int tree, final List<byte[]> keys) {
     final byte[][] out = new byte[keys.size()][];
     final Roots r = readers.enterShort(currentSupplier);
     try {
-      final long root = r.roots[tree];
       for (int i = 0; i < out.length; i++) {
-        out[i] =
-            ruledOut(tree, keys.get(i))
-                ? null
-                : counted(tree, decode(tree, btree.get(root, keys.get(i))));
+        out[i] = ruledOut(tree, keys.get(i)) ? null : counted(tree, read(r, tree, keys.get(i)));
       }
     } finally {
       readers.exitShort(r);
@@ -466,17 +550,16 @@ public final class PageStore implements AutoCloseable {
     }
 
     public byte[] get(final int tree, final byte[] key) {
-      return ruledOut(tree, key)
-          ? null
-          : counted(tree, decode(tree, btree.get(roots.roots[tree], key)));
+      return ruledOut(tree, key) ? null : counted(tree, read(roots, tree, key));
     }
 
     public boolean contains(final int tree, final byte[] key) {
-      return !ruledOut(tree, key) && counted(tree, btree.contains(roots.roots[tree], key));
+      return !ruledOut(tree, key) && counted(tree, has(roots, tree, key));
     }
 
-    public Cursor cursor(final int tree) {
-      return new Cursor(btree, roots.roots[tree], encoded[tree]);
+    public KeyCursor cursor(final int tree) {
+      final Cursor c = new Cursor(btree, roots.roots[tree], encoded[tree]);
+      return roots.hasPending(tree) ? new MergedCursor(roots.runs(tree), c, encoded[tree]) : c;
     }
 
     @Override
@@ -491,9 +574,29 @@ public final class PageStore implements AutoCloseable {
   // writes
   // =====================================================================================
 
+  /**
+   * Pages freed by an apply, handed to the free space once the version that drops them is known.
+   */
+  private static final class Frees {
+    private long[] pids = new long[1024];
+    private int[] counts = new int[1024];
+    private int n;
+
+    void add(final long pid, final int pages) {
+      if (n == pids.length) {
+        pids = Arrays.copyOf(pids, n * 2);
+        counts = Arrays.copyOf(counts, n * 2);
+      }
+      pids[n] = pid;
+      counts[n++] = pages;
+    }
+  }
+
   private final class VersionAlloc implements BTree.Alloc {
     private final long version;
     private final Staging stage;
+    // non-null: frees are collected, for a version not known yet
+    private final Frees deferred;
 
     VersionAlloc(final long version) {
       this(version, staging);
@@ -502,6 +605,13 @@ public final class PageStore implements AutoCloseable {
     VersionAlloc(final long version, final Staging stage) {
       this.version = version;
       this.stage = stage;
+      this.deferred = null;
+    }
+
+    VersionAlloc(final Staging stage, final Frees deferred) {
+      this.version = -1;
+      this.stage = stage;
+      this.deferred = deferred;
     }
 
     @Override
@@ -535,6 +645,10 @@ public final class PageStore implements AutoCloseable {
 
     @Override
     public void free(final long pid, final int pages) {
+      if (deferred != null) {
+        deferred.add(pid, pages);
+        return;
+      }
       synchronized (free) {
         free.free(pid, pages, captured, version);
       }
@@ -636,39 +750,63 @@ public final class PageStore implements AutoCloseable {
     }
     final int[] usedTrees = Arrays.copyOf(trees, used);
     final BTree.Ops[] usedOps = Arrays.copyOf(ops, used);
-    final long version = current.version + 1;
-    wal.append(version, usedTrees, usedOps);
-    applyAndPublish(version, usedTrees, usedOps);
+    final long seq = lastSeq + 1;
+    wal.append(seq, usedTrees, usedOps);
+    buffer(seq, usedTrees, usedOps);
     maybeCheckpoint();
   }
 
-  private void applyAndPublish(final long version, final int[] trees, final BTree.Ops[] ops) {
-    promote();
-    final long[] roots = current.roots.clone();
-    final VersionAlloc alloc = new VersionAlloc(version);
-    try {
-      for (int i = 0; i < trees.length; i++) {
-        roots[trees[i]] = btree.apply(roots[trees[i]], ops[i], alloc);
-        // before the publish below: a reader that sees the new root sees the bits
-        final BTree.Ops o = ops[i];
-        for (int k = 0; k < o.size(); k++) {
-          if (o.vals()[k] != null) {
-            addToFilter(trees[i], o.keys()[k]);
-          }
+  /**
+   * Publishes a commit's operations on top of the buffered ones; its pages are written by the next
+   * checkpoint. Under the write lock (or while opening).
+   */
+  private void buffer(final long seq, final int[] trees, final BTree.Ops[] ops) {
+    // only commits and freezes change the active runs, both under the write lock
+    final Runs[] active = Arrays.copyOf(current.active, treeIds.size());
+    for (int i = 0; i < trees.length; i++) {
+      final BTree.Ops o = ops[i];
+      // before the publish below: a reader that sees the new state sees the bits
+      for (int k = 0; k < o.size(); k++) {
+        if (o.vals()[k] != null) {
+          addToFilter(trees[i], o.keys()[k]);
         }
       }
-      staging.flush();
-    } catch (final RuntimeException e) {
-      // nothing was published: the new pages are unreachable, reclaimed with the next restart
-      staging.flush();
-      throw e;
+      final long bytes = Runs.bytesOf(o);
+      final Runs prior = active[trees[i]] == null ? Runs.EMPTY : active[trees[i]];
+      active[trees[i]] = prior.add(o, bytes);
+      activeBytes += bytes;
     }
-    current = new Roots(version, roots);
+    synchronized (publishLock) {
+      final Roots c = current;
+      current = new Roots(c.version + 1, seq, c.applied, c.roots, active, c.frozen);
+    }
+    lastSeq = seq;
   }
 
   private void promote() {
     synchronized (free) {
       free.promote(completed, readers.minVersion());
+    }
+  }
+
+  /**
+   * Before a change to the pages of tree outside the buffer (a clear, a bulk load): the commits
+   * buffered for it go into its pages first, as they are older, and no apply is running. Under the
+   * write lock.
+   */
+  private void quiesce(final int tree) {
+    awaitInflight();
+    if (current.hasPending(tree)) {
+      startCheckpoint();
+      awaitInflight();
+    }
+  }
+
+  /** Publishes new roots, keeping the buffered commits. Under the write lock, no apply running. */
+  private void publishRoots(final long version, final long[] roots) {
+    synchronized (publishLock) {
+      final Roots c = current;
+      current = new Roots(version, c.seq, c.applied, roots, c.active, c.frozen);
     }
   }
 
@@ -678,12 +816,13 @@ public final class PageStore implements AutoCloseable {
     final java.util.concurrent.Future<?> durable;
     writeLock.lock();
     try {
+      quiesce(tree);
       final Roots r = current;
       final long version = r.version + 1;
       btree.freeTree(r.roots[tree], new VersionAlloc(version));
       final long[] roots = r.roots.clone();
       roots[tree] = 0;
-      current = new Roots(version, roots);
+      publishRoots(version, roots);
       durable = captureCheckpoint();
     } finally {
       writeLock.unlock();
@@ -756,12 +895,13 @@ public final class PageStore implements AutoCloseable {
       final java.util.concurrent.Future<?> durable;
       writeLock.lock();
       try {
+        quiesce(tree);
         final Roots r = current;
         final long version = r.version + 1;
         final long[] roots = r.roots.clone();
         if (roots[tree] == 0) {
           roots[tree] = built;
-          current = new Roots(version, roots);
+          publishRoots(version, roots);
         } else if (built != 0) {
           // merge the built tree into the existing one in chunks, publish once
           final VersionAlloc alloc = new VersionAlloc(version);
@@ -786,7 +926,7 @@ public final class PageStore implements AutoCloseable {
           btree.freeTree(built, alloc);
           staging.flush();
           roots[tree] = root;
-          current = new Roots(version, roots);
+          publishRoots(version, roots);
         }
         durable = captureCheckpoint();
       } finally {
@@ -823,16 +963,29 @@ public final class PageStore implements AutoCloseable {
   // checkpoints and recovery
   // =====================================================================================
 
+  /**
+   * Starts a checkpoint once the buffered commits reach the checkpoint size or age. While one is
+   * running, the commits buffer on; once they reach twice the size, the committer waits for it, so
+   * that the buffer stays bounded when the pages cannot keep up. Under the write lock.
+   */
   private void maybeCheckpoint() {
-    final long bytes = pagesSinceCheckpoint * (long) config.pageSize();
-    if (bytes >= config.checkpointBytes()
-        || wal.bytesSinceRoll() >= config.checkpointBytes()
-        || System.nanoTime() - lastCheckpointNanos
-            >= TimeUnit.MILLISECONDS.toNanos(config.checkpointMillis())) {
-      if (inflight == null || inflight.isDone()) {
-        startCheckpoint();
-      }
+    if (activeBytes == 0) {
+      return;
     }
+    final boolean big =
+        activeBytes >= config.checkpointBytes() || wal.bytesSinceRoll() >= config.checkpointBytes();
+    if (!big
+        && System.nanoTime() - lastCheckpointNanos
+            < TimeUnit.MILLISECONDS.toNanos(config.checkpointMillis())) {
+      return;
+    }
+    if (inflight != null && !inflight.isDone()) {
+      if (activeBytes < 2 * config.checkpointBytes()) {
+        return;
+      }
+      awaitInflight();
+    }
+    startCheckpoint();
   }
 
   /** Makes everything committed so far durable, and waits for it. */
@@ -902,18 +1055,69 @@ public final class PageStore implements AutoCloseable {
   }
 
   /**
-   * Captures a checkpoint at the current version, under the write lock, and makes it durable in the
-   * background: the pages written so far are forced, then the meta page is written.
+   * Starts a checkpoint of everything committed so far. Under the write lock, with no checkpoint
+   * running: the buffered commits are frozen and the write-ahead log moves to a new file, so that
+   * the commits from here on go to that file and to a new buffer. The rest runs in the background:
+   * the frozen commits are applied to the trees, once per page however many commits changed it, the
+   * new roots are published, then the pages are forced and the meta page written.
    */
   private void startCheckpoint() {
-    final Roots r = current;
     final long walSeq = wal.seq() + 1;
+    wal.open(walSeq);
+    final Roots frozen;
+    synchronized (publishLock) {
+      final Roots c = current;
+      if (c.frozen.length != 0) {
+        throw new IllegalStateException("a checkpoint is already applying commits");
+      }
+      // the same content for readers: no new version
+      frozen = new Roots(c.version, c.seq, c.applied, c.roots, NO_RUNS, c.active);
+      current = frozen;
+    }
+    final long frozenBytes = activeBytes;
+    activeBytes = 0;
+    lastCheckpointNanos = System.nanoTime();
+    inflight = checkpointer.submit(() -> applyAndCheckpoint(frozen, frozenBytes, walSeq));
+  }
+
+  /** The background part of a checkpoint (see {@link #startCheckpoint}). */
+  private void applyAndCheckpoint(final Roots frozen, final long frozenBytes, final long walSeq) {
+    final long t0 = System.nanoTime();
+    // apply the frozen commits; nothing reachable points at the new pages until the publish
+    final long[] roots = frozen.roots.clone();
+    final Frees frees = new Frees();
+    final VersionAlloc alloc = new VersionAlloc(applyStaging, frees);
+    long ops = 0;
+    promote();
+    try {
+      for (int t = 0; t < frozen.frozen.length; t++) {
+        if (frozen.frozen[t] != null) {
+          final BTree.Ops merged = frozen.frozen[t].merged();
+          ops += merged.size();
+          roots[t] = btree.apply(roots[t], merged, alloc);
+        }
+      }
+    } finally {
+      applyStaging.flush();
+    }
+    // publish: a new version, as readers of the earlier ones may visit the pages this drops
+    final long version;
+    synchronized (publishLock) {
+      final Roots c = current;
+      version = c.version + 1;
+      current = new Roots(version, c.seq, frozen.seq, roots, c.active, NO_RUNS);
+    }
+    final long t1 = System.nanoTime();
     final long flPid;
     final int flPages;
     final long[] words;
     final long nextPid;
     final long seq;
+    final long pages;
     synchronized (free) {
+      for (int i = 0; i < frees.n; i++) {
+        free.free(frees.pids[i], frees.counts[i], captured, version);
+      }
       if (lastFreelistPid != 0) {
         free.free(lastFreelistPid, lastFreelistPages, captured, 0);
       }
@@ -926,36 +1130,33 @@ public final class PageStore implements AutoCloseable {
       captured++;
       free.captured();
       seq = checkpointSeq + captured;
+      pages = pagesSinceCheckpoint;
+      pagesSinceCheckpoint = 0;
     }
     writeLongs(flPid, words);
     lastFreelistPid = flPid;
     lastFreelistPages = flPages;
-    wal.open(walSeq);
-    final long pages = pagesSinceCheckpoint;
-    pagesSinceCheckpoint = 0;
-    lastCheckpointNanos = System.nanoTime();
-    inflight =
-        checkpointer.submit(
-            () -> {
-              final long t0 = System.nanoTime();
-              final int chunks = file.sync();
-              final long t1 = System.nanoTime();
-              writeMeta(seq, r, nextPid, flPid, flPages, words.length, walSeq);
-              LOG.info(
-                  "checkpoint {}: {} pages in {} chunk files, fsync {} ms, meta {} ms",
-                  seq,
-                  pages,
-                  chunks,
-                  (t1 - t0) / 1_000_000,
-                  (System.nanoTime() - t1) / 1_000_000);
-              synchronized (free) {
-                completed++;
-              }
-              // the older meta page still refers to its WAL files
-              wal.deleteBefore(olderMetaWalSeq);
-              olderMetaWalSeq = metaWalSeq;
-              metaWalSeq = walSeq;
-            });
+    final int chunks = file.sync();
+    final long t2 = System.nanoTime();
+    writeMeta(seq, frozen.seq, roots, nextPid, flPid, flPages, words.length, walSeq);
+    LOG.info(
+        "checkpoint {}: {} ops ({} MB buffered) applied in {} ms, {} pages in {} chunk files,"
+            + " fsync {} ms, meta {} ms",
+        seq,
+        ops,
+        frozenBytes >> 20,
+        (t1 - t0) / 1_000_000,
+        pages,
+        chunks,
+        (t2 - t1) / 1_000_000,
+        (System.nanoTime() - t2) / 1_000_000);
+    synchronized (free) {
+      completed++;
+    }
+    // the older meta page still refers to its WAL files
+    wal.deleteBefore(olderMetaWalSeq);
+    olderMetaWalSeq = metaWalSeq;
+    metaWalSeq = walSeq;
   }
 
   private void writeLongs(final long pid, final long[] values) {
@@ -969,7 +1170,8 @@ public final class PageStore implements AutoCloseable {
 
   private void writeMeta(
       final long seq,
-      final Roots r,
+      final long applied,
+      final long[] roots,
       final long nextPid,
       final long flPid,
       final int flPages,
@@ -984,7 +1186,7 @@ public final class PageStore implements AutoCloseable {
     s.set(INT, p + 8, FORMAT);
     s.set(INT, p + 12, ps);
     s.set(LONG, p + 16, seq);
-    s.set(LONG, p + 24, r.version);
+    s.set(LONG, p + 24, applied);
     s.set(LONG, p + 32, nextPid);
     s.set(LONG, p + 40, flPid);
     s.set(INT, p + 48, flPages);
@@ -996,7 +1198,7 @@ public final class PageStore implements AutoCloseable {
       final byte[] id = treeIds.get(i);
       s.set(SHORT, at, (short) id.length);
       MemorySegment.copy(id, 0, s, BYTE, at + 2, id.length);
-      s.set(LONG, at + 2 + id.length, r.roots[i]);
+      s.set(LONG, at + 2 + id.length, roots[i]);
       s.set(BYTE, at + 10 + id.length, (byte) (encoded[i] ? 1 : 0));
       at += 11 + id.length;
     }
@@ -1116,7 +1318,7 @@ public final class PageStore implements AutoCloseable {
       Wal.read(
           Wal.file(dir, seq),
           rec -> {
-            if (rec.version() <= current.version) {
+            if (rec.version() <= lastSeq) {
               return;
             }
             final Batch b = new Batch(treeIds.size());
@@ -1137,7 +1339,7 @@ public final class PageStore implements AutoCloseable {
                 os.add(o);
               }
             }
-            applyAndPublish(
+            buffer(
                 rec.version(),
                 ts.stream().mapToInt(Integer::intValue).toArray(),
                 os.toArray(new BTree.Ops[0]));

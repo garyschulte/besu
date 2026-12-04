@@ -21,7 +21,7 @@ import org.hyperledger.besu.plugin.services.storage.SnappableKeyValueStorage;
 import org.hyperledger.besu.plugin.services.storage.SnappedKeyValueStorage;
 import org.hyperledger.besu.plugin.services.storage.SortedWriter;
 import org.hyperledger.besu.plugin.services.storage.pagestore.engine.Batch;
-import org.hyperledger.besu.plugin.services.storage.pagestore.engine.Cursor;
+import org.hyperledger.besu.plugin.services.storage.pagestore.engine.KeyCursor;
 import org.hyperledger.besu.plugin.services.storage.pagestore.engine.PageStore;
 
 import java.lang.ref.Cleaner;
@@ -136,7 +136,7 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
     }
   }
 
-  static Optional<NearestKeyValue> nearest(final Cursor c) {
+  static Optional<NearestKeyValue> nearest(final KeyCursor c) {
     if (!c.isValid()) {
       return Optional.empty();
     }
@@ -206,7 +206,7 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
       final byte[] startKey,
       final byte[] endKey,
       final boolean withValues) {
-    final Cursor c =
+    final KeyCursor c =
         startKey == null ? view.cursor(tree).first() : view.cursor(tree).seekGE(startKey);
     final Runnable release = ownsView ? view::close : () -> {};
     final Spliterator<Pair<byte[], byte[]>> split =

@@ -202,7 +202,7 @@ class PageStoreModelTest {
       }
       try (PageStore.View v = store.view()) {
         // full forward scan
-        final Cursor c = v.cursor(t).first();
+        final KeyCursor c = v.cursor(t).first();
         for (final Map.Entry<Key, byte[]> e : m.entrySet()) {
           assertThat(c.isValid()).isTrue();
           assertThat(c.key()).isEqualTo(e.getKey().b);
@@ -211,7 +211,7 @@ class PageStoreModelTest {
         }
         assertThat(c.isValid()).isFalse();
         // full backward scan
-        final Cursor back = v.cursor(t).last();
+        final KeyCursor back = v.cursor(t).last();
         for (final Map.Entry<Key, byte[]> e : m.descendingMap().entrySet()) {
           assertThat(back.isValid()).isTrue();
           assertThat(back.key()).isEqualTo(e.getKey().b);
@@ -222,14 +222,14 @@ class PageStoreModelTest {
         for (int i = 0; i < 200; i++) {
           final byte[] probe = randomKey(r);
           final Map.Entry<Key, byte[]> ge = m.ceilingEntry(new Key(probe));
-          final Cursor g = v.cursor(t).seekGE(probe);
+          final KeyCursor g = v.cursor(t).seekGE(probe);
           if (ge == null) {
             assertThat(g.isValid()).isFalse();
           } else {
             assertThat(g.key()).isEqualTo(ge.getKey().b);
           }
           final Map.Entry<Key, byte[]> le = m.floorEntry(new Key(probe));
-          final Cursor l = v.cursor(t).seekLE(probe);
+          final KeyCursor l = v.cursor(t).seekLE(probe);
           if (le == null) {
             assertThat(l.isValid()).isFalse();
           } else {
@@ -269,6 +269,116 @@ class PageStoreModelTest {
     assertThat(store.get(0, "k1".getBytes())).isEqualTo("x19-1".getBytes());
     assertThat(store.get(0, "k3".getBytes())).isNull();
     store.close();
+  }
+
+  @Test
+  void cursorOverBufferAndPagesWalksBothWays() {
+    final PageStore store = open(4096);
+    final Random r = new Random(7);
+    final TreeMap<Key, byte[]> model = new TreeMap<>();
+    // some of it in the pages, the rest buffered in several runs, deletes among them
+    for (int round = 0; round < 40; round++) {
+      final Batch b = new Batch(TREES.size());
+      for (int i = 0; i < 50; i++) {
+        final byte[] k = new byte[] {(byte) r.nextInt(16), (byte) r.nextInt(16)};
+        if (r.nextInt(3) == 0) {
+          b.delete(2, k);
+          model.remove(new Key(k));
+        } else {
+          final byte[] v = randomValue(r);
+          b.put(2, k, v);
+          model.put(new Key(k), v);
+        }
+      }
+      store.commit(b);
+      if (round == 20) {
+        store.checkpointSync();
+      }
+    }
+    try (PageStore.View v = store.view()) {
+      for (int walk = 0; walk < 200; walk++) {
+        final byte[] probe = new byte[] {(byte) r.nextInt(16), (byte) r.nextInt(16)};
+        final boolean up = r.nextBoolean();
+        final KeyCursor c = up ? v.cursor(2).seekGE(probe) : v.cursor(2).seekLE(probe);
+        Map.Entry<Key, byte[]> expected =
+            up ? model.ceilingEntry(new Key(probe)) : model.floorEntry(new Key(probe));
+        for (int step = 0; step < 30; step++) {
+          if (expected == null) {
+            assertThat(c.isValid()).isFalse();
+            break;
+          }
+          assertThat(c.isValid()).isTrue();
+          assertThat(c.key()).isEqualTo(expected.getKey().b);
+          assertThat(c.value()).isEqualTo(expected.getValue());
+          if (r.nextBoolean()) {
+            c.next();
+            expected = model.higherEntry(expected.getKey());
+          } else {
+            c.prev();
+            expected = model.lowerEntry(expected.getKey());
+          }
+        }
+      }
+    }
+    store.close();
+  }
+
+  @Test
+  void readersSeeWholeCommitsWhileCheckpointsApplyThem() throws Exception {
+    final PageStore store = open(4096);
+    final int keys = 2000;
+    final java.util.concurrent.atomic.AtomicBoolean stop =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    final java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    final Thread[] readers = new Thread[4];
+    for (int t = 0; t < readers.length; t++) {
+      readers[t] =
+          new Thread(
+              () -> {
+                final Random r = new Random(Thread.currentThread().threadId());
+                try {
+                  while (!stop.get()) {
+                    // every commit rewrites every key with its round: a view holds one round
+                    try (PageStore.View v = store.view()) {
+                      final byte[] first = v.get(0, key(0));
+                      for (int i = 0; i < 50; i++) {
+                        assertThat(v.get(0, key(r.nextInt(keys)))).isEqualTo(first);
+                      }
+                    }
+                    // a short read sees some complete round
+                    final byte[] one = store.get(0, key(r.nextInt(keys)));
+                    assertThat(one == null || one.length == 4).isTrue();
+                  }
+                } catch (final Throwable e) {
+                  failure.compareAndSet(null, e);
+                }
+              });
+      readers[t].start();
+    }
+    for (int round = 0; round < 300; round++) {
+      final Batch b = new Batch(TREES.size());
+      final byte[] v = java.nio.ByteBuffer.allocate(4).putInt(round).array();
+      for (int i = 0; i < keys; i++) {
+        b.put(0, key(i), v);
+      }
+      store.commit(b);
+    }
+    stop.set(true);
+    for (final Thread t : readers) {
+      t.join();
+    }
+    assertThat(failure.get()).isNull();
+    store.checkpointSync();
+    for (int i = 0; i < keys; i++) {
+      assertThat(store.get(0, key(i)))
+          .isEqualTo(java.nio.ByteBuffer.allocate(4).putInt(299).array());
+    }
+    store.close();
+  }
+
+  private static byte[] key(final int i) {
+    return ("key-" + i).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
   }
 
   @Test
@@ -378,7 +488,7 @@ class PageStoreModelTest {
     }
     model.putAll(run);
     try (PageStore.View v = store.view()) {
-      final Cursor c = v.cursor(0).first();
+      final KeyCursor c = v.cursor(0).first();
       for (final Map.Entry<Key, byte[]> e : model.entrySet()) {
         assertThat(c.isValid()).isTrue();
         assertThat(c.key()).isEqualTo(e.getKey().b);

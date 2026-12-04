@@ -24,7 +24,7 @@ import java.lang.foreign.MemorySegment;
  * cursor. For a branch level the index is the child index (-1 for the leftmost child), for the leaf
  * level the entry index.
  */
-public final class Cursor {
+public final class Cursor implements KeyCursor {
   private final BTree tree;
   private final PageFile file;
   private final long root;
@@ -46,6 +46,7 @@ public final class Cursor {
     this.encoded = encoded;
   }
 
+  @Override
   public boolean isValid() {
     return valid;
   }
@@ -60,6 +61,7 @@ public final class Cursor {
   }
 
   /** Positions at the first key >= key. */
+  @Override
   public Cursor seekGE(final byte[] key) {
     if (!descend(key)) {
       return this;
@@ -79,6 +81,7 @@ public final class Cursor {
   }
 
   /** Positions at the last key <= key. */
+  @Override
   public Cursor seekLE(final byte[] key) {
     if (!descend(key)) {
       return this;
@@ -97,6 +100,7 @@ public final class Cursor {
     return this;
   }
 
+  @Override
   public Cursor first() {
     valid = false;
     if (root == 0) {
@@ -109,6 +113,7 @@ public final class Cursor {
     return this;
   }
 
+  @Override
   public Cursor last() {
     valid = false;
     if (root == 0) {
@@ -163,11 +168,13 @@ public final class Cursor {
     }
   }
 
+  @Override
   public void next() {
     idx[depth]++;
     skipEmptyForward();
   }
 
+  @Override
   public void prev() {
     idx[depth]--;
     skipEmptyBackward();
@@ -233,11 +240,13 @@ public final class Cursor {
     }
   }
 
+  @Override
   public byte[] key() {
     final long pid = pids[depth];
     return tree.readKey(file.segment(pid), file.offset(pid), idx[depth]);
   }
 
+  @Override
   public byte[] value() {
     final long pid = pids[depth];
     final byte[] stored = tree.readValue(file.segment(pid), file.offset(pid), idx[depth]);
@@ -245,6 +254,7 @@ public final class Cursor {
   }
 
   /** Compares the current key with the given key without copying it. */
+  @Override
   public int compareKeyTo(final byte[] other) {
     final long pid = pids[depth];
     final MemorySegment s = file.segment(pid);
