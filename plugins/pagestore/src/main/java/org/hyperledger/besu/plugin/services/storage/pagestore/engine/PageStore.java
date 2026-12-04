@@ -201,6 +201,20 @@ public final class PageStore implements AutoCloseable {
             return t;
           });
   private java.util.concurrent.Future<?> inflight;
+  // threads that read the leaves an apply is about to rewrite into the page cache, ahead of it
+  private static final int PREFETCH_THREADS = Integer.getInteger("pagestore.prefetchThreads", 32);
+  // operations applied per step: the next step's leaves are read while this one is applied
+  private static final int APPLY_CHUNK = Integer.getInteger("pagestore.applyChunk", 65536);
+  private final java.util.concurrent.ExecutorService prefetcher =
+      PREFETCH_THREADS <= 0
+          ? null
+          : java.util.concurrent.Executors.newFixedThreadPool(
+              PREFETCH_THREADS,
+              r -> {
+                final Thread t = new Thread(r, "pagestore-prefetch");
+                t.setDaemon(true);
+                return t;
+              });
   private long pagesSinceCheckpoint;
   private long lastCheckpointNanos = System.nanoTime();
 
@@ -1080,6 +1094,68 @@ public final class PageStore implements AutoCloseable {
     inflight = checkpointer.submit(() -> applyAndCheckpoint(frozen, frozenBytes, walSeq));
   }
 
+  /**
+   * Applies ops to the tree at root in steps of APPLY_CHUNK operations, while threads read the
+   * leaves of the next step into the page cache: the apply rewrites leaves one after the other, and
+   * a leaf not in memory would otherwise keep a single read in flight at a time. The leaves read
+   * are those of the tree before the apply, which stays intact until the new roots are published.
+   */
+  private long applyWithReadAhead(final long root, final BTree.Ops ops, final VersionAlloc alloc) {
+    final int n = ops.size();
+    if (prefetcher == null || n <= APPLY_CHUNK / 4) {
+      return btree.apply(root, ops, alloc);
+    }
+    long r = root;
+    java.util.concurrent.CompletableFuture<Void> ahead =
+        readAhead(root, ops, 0, Math.min(n, APPLY_CHUNK));
+    for (int lo = 0; lo < n; lo += APPLY_CHUNK) {
+      final int hi = Math.min(n, lo + APPLY_CHUNK);
+      ahead.join();
+      if (hi < n) {
+        ahead = readAhead(root, ops, hi, Math.min(n, hi + APPLY_CHUNK));
+      }
+      final BTree.Ops step =
+          lo == 0 && hi == n
+              ? ops
+              : new BTree.Ops(
+                  Arrays.copyOfRange(ops.keys(), lo, hi),
+                  Arrays.copyOfRange(ops.vals(), lo, hi),
+                  hi - lo);
+      r = btree.apply(r, step, alloc);
+      // the next step descends through the pages this one wrote: they must be in the file
+      applyStaging.flush();
+    }
+    return r;
+  }
+
+  /**
+   * Reads the leaves of ops [lo, hi) of the tree at root into the page cache, on several threads.
+   */
+  private java.util.concurrent.CompletableFuture<Void> readAhead(
+      final long root, final BTree.Ops ops, final int lo, final int hi) {
+    if (root == 0 || hi <= lo) {
+      return java.util.concurrent.CompletableFuture.completedFuture(null);
+    }
+    final int parts = Math.min(PREFETCH_THREADS, Math.max(1, (hi - lo) / 64));
+    final java.util.concurrent.CompletableFuture<?>[] fs =
+        new java.util.concurrent.CompletableFuture<?>[parts];
+    for (int i = 0; i < parts; i++) {
+      final int from = lo + (int) ((long) (hi - lo) * i / parts);
+      final int to = lo + (int) ((long) (hi - lo) * (i + 1) / parts);
+      fs[i] =
+          java.util.concurrent.CompletableFuture.runAsync(
+              () -> {
+                long last = -1;
+                for (int k = from; k < to && !closed.get(); k++) {
+                  last = btree.prefetch(root, ops.keys()[k], last);
+                }
+              },
+              prefetcher);
+    }
+    // a failed read ahead only costs time: the apply reads what it needs anyway
+    return java.util.concurrent.CompletableFuture.allOf(fs).exceptionally(e -> null);
+  }
+
   /** The background part of a checkpoint (see {@link #startCheckpoint}). */
   private void applyAndCheckpoint(final Roots frozen, final long frozenBytes, final long walSeq) {
     final long t0 = System.nanoTime();
@@ -1094,7 +1170,7 @@ public final class PageStore implements AutoCloseable {
         if (frozen.frozen[t] != null) {
           final BTree.Ops merged = frozen.frozen[t].merged();
           ops += merged.size();
-          roots[t] = btree.apply(roots[t], merged, alloc);
+          roots[t] = applyWithReadAhead(roots[t], merged, alloc);
         }
       }
     } finally {
@@ -1464,6 +1540,9 @@ public final class PageStore implements AutoCloseable {
       checkpointSync();
       saveFilters();
       checkpointer.shutdown();
+      if (prefetcher != null) {
+        prefetcher.shutdown();
+      }
       wal.close();
       file.close();
     } finally {

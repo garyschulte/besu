@@ -160,6 +160,38 @@ public final class BTree {
   }
 
   /**
+   * Brings the leaf that holds or would hold key into the page cache, unless it is page skip, and
+   * returns its page id (0 for an empty tree). For a writer that is about to rewrite many leaves
+   * one after the other: several threads reading ahead keep the disk busy with more than one read.
+   */
+  public long prefetch(final long root, final byte[] key, final long skip) {
+    if (root == 0) {
+      return 0;
+    }
+    final int h = Pages.head(key);
+    long pid = root;
+    int depth = height(root);
+    while (depth > 1) {
+      final MemorySegment cb = branchPage(pid);
+      if (cb != null) {
+        pid = Pages.branchChild(cb, 0, Pages.branchSearch(cb, 0, key, h));
+      } else {
+        final MemorySegment s = file.segment(pid);
+        final long p = file.offset(pid);
+        if (s.get(BYTE, p) != BRANCH) {
+          return pid; // the height was off: a leaf, read through the mapping already
+        }
+        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key, h));
+      }
+      depth--;
+    }
+    if (pid != skip) {
+      file.read(pid, leafBuf.get(), pageSize);
+    }
+    return pid;
+  }
+
+  /**
    * The leaf page pid, read with pread into this thread's buffer (offset 0), or null if it is not a
    * leaf after all.
    */
