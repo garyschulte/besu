@@ -137,11 +137,30 @@ class PageStoreModelTest {
           for (int i = 0; i < 2000; i++) {
             add.put(new Key(randomKey(r)), randomValue(r));
           }
+          // in a bulk load or not; held in memory or spilled to pages, by size
+          final PageStore.BulkLoad load = r.nextBoolean() ? store.startBulkLoad(t) : null;
           try (PageStore.BulkWriter w = store.bulkWriter(t)) {
             add.forEach((k, v) -> w.put(k.b, v));
             w.commit();
           }
           model[t].putAll(add);
+          if (load != null) {
+            // a commit after the bulk writer's over some of its keys wins
+            final Batch later = new Batch(TREES.size());
+            int n = 0;
+            for (final Key k : add.keySet()) {
+              if (n++ % 7 == 0) {
+                final byte[] v = randomValue(r);
+                later.put(t, k.b, v);
+                model[t].put(k, v);
+              }
+            }
+            store.commit(later);
+            if (r.nextBoolean()) {
+              verify(store, model, r);
+            }
+            load.close();
+          }
         }
         if (round % 50 == 49) {
           if (r.nextBoolean()) {
@@ -456,6 +475,70 @@ class PageStoreModelTest {
     assertThat(again.get(0, "k49".getBytes())).hasSize(100);
     assertThat(again.get(0, "after".getBytes())).isEqualTo("ok".getBytes());
     again.close();
+  }
+
+  @Test
+  void bulkLoadKeepsCommitOrderAndIsDurableWhenClosed() throws Exception {
+    PageStore store = open(4096);
+    final Random r = new Random(5);
+    final TreeMap<Key, byte[]> model = new TreeMap<>();
+    // older commits, some of whose keys the bulk writers overwrite
+    final List<byte[]> older = new ArrayList<>();
+    final Batch b = new Batch(TREES.size());
+    for (int i = 0; i < 5000; i++) {
+      final byte[] k = key(i * 2);
+      final byte[] v = randomValue(r);
+      b.put(0, k, v);
+      model.put(new Key(k), v);
+      older.add(k);
+    }
+    store.commit(b);
+    final PageStore.BulkLoad load = store.startBulkLoad(0);
+    // one writer small enough to stay in memory, one that spills to pages, one rolled back
+    for (final int entries : new int[] {3000, 40_000}) {
+      final TreeMap<Key, byte[]> add = new TreeMap<>();
+      for (int i = 0; i < entries; i++) {
+        final byte[] v = new byte[100];
+        r.nextBytes(v);
+        add.put(new Key(key(i * 3)), v);
+      }
+      try (PageStore.BulkWriter w = store.bulkWriter(0)) {
+        add.forEach((k, v) -> w.put(k.b, v));
+        w.commit();
+      }
+      model.putAll(add);
+    }
+    try (PageStore.BulkWriter w = store.bulkWriter(0)) {
+      w.put(key(1), new byte[] {9});
+      // dropped by close
+    }
+    final var held = PageStore.class.getDeclaredField("bulkHeld");
+    held.setAccessible(true);
+    assertThat(((java.util.concurrent.atomic.AtomicLong) held.get(store)).get()).isZero();
+    // a later commit over some of the bulk keys wins
+    final Batch later = new Batch(TREES.size());
+    for (int i = 0; i < 40_000; i += 11) {
+      final byte[] v = {(byte) i};
+      later.put(0, key(i * 3), v);
+      model.put(new Key(key(i * 3)), v);
+    }
+    store.commit(later);
+    assertThat(store.get(0, key(1))).isNull();
+    load.close();
+    // durable: a crash right after the load loses nothing
+    simulateCrash(store);
+    store = open(4096);
+    try (PageStore.View v = store.view()) {
+      final KeyCursor c = v.cursor(0).first();
+      for (final Map.Entry<Key, byte[]> e : model.entrySet()) {
+        assertThat(c.isValid()).isTrue();
+        assertThat(c.key()).isEqualTo(e.getKey().b);
+        assertThat(c.value()).isEqualTo(e.getValue());
+        c.next();
+      }
+      assertThat(c.isValid()).isFalse();
+    }
+    store.close();
   }
 
   @Test

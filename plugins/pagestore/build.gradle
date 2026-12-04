@@ -120,4 +120,6 @@ tasks.named('test') {
   // checkpoints apply in steps of a few operations with read-ahead, as big ones do
   systemProperty 'pagestore.applyChunk', '64'
   systemProperty 'pagestore.prefetchThreads', '4'
+  // bulk writers hold a few MB at most: small loads stay in memory, bigger ones spill to pages
+  systemProperty 'pagestore.bulkHeapMB', '3'
 }

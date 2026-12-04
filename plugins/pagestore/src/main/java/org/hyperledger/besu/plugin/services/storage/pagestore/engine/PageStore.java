@@ -282,6 +282,7 @@ public final class PageStore implements AutoCloseable {
       }
     }
     current = new Roots(current.version, current.seq, current.applied, r, NO_RUNS, NO_RUNS);
+    bulkLoads = new java.util.concurrent.atomic.AtomicIntegerArray(treeIds.size());
     wal.open(Math.max(metaWalSeq, lastWalSeq() + 1));
     replay();
     checkpointSync();
@@ -797,6 +798,23 @@ public final class PageStore implements AutoCloseable {
     lastSeq = seq;
   }
 
+  /**
+   * Publishes a bulk writer's entries on top of the buffered operations, which its keys are in the
+   * filter for already. Not in the write-ahead log: durable at the next checkpoint. Under the write
+   * lock.
+   */
+  private void bufferRun(final int tree, final BTree.Ops ops) {
+    final Runs[] active = Arrays.copyOf(current.active, treeIds.size());
+    final long bytes = Runs.bytesOf(ops);
+    final Runs prior = active[tree] == null ? Runs.EMPTY : active[tree];
+    active[tree] = prior.add(ops, bytes);
+    activeBytes += bytes;
+    synchronized (publishLock) {
+      final Roots c = current;
+      current = new Roots(c.version + 1, c.seq, c.applied, c.roots, active, c.frozen);
+    }
+  }
+
   private void promote() {
     synchronized (free) {
       free.promote(completed, readers.minVersion());
@@ -844,59 +862,178 @@ public final class PageStore implements AutoCloseable {
     awaitUninterruptibly(durable);
   }
 
-  /** Loads sorted entries into a tree, merged with what it holds, then made durable. */
+  /**
+   * Heap the bulk writers may hold between them before they write their entries to pages instead:
+   * held entries go into the buffer at commit, without building a tree of their own first.
+   */
+  private static final long BULK_HEAP_BYTES = Long.getLong("pagestore.bulkHeapMB", 1024) << 20;
+
+  private final java.util.concurrent.atomic.AtomicLong bulkHeld =
+      new java.util.concurrent.atomic.AtomicLong();
+
+  // per tree, the bulk loads open on it
+  private final java.util.concurrent.atomic.AtomicIntegerArray bulkLoads;
+
+  private boolean bulkLoading(final int tree) {
+    return bulkLoads.get(tree) > 0;
+  }
+
+  /**
+   * A bulk load of some trees, such as a sync that starts them over and starts over again if it
+   * fails: until it ends for a tree, the bulk writers of that tree commit without making their
+   * entries durable, which the next checkpoint does, and a crash can lose them while it keeps
+   * commits that came after. Ending the load makes everything committed so far durable.
+   */
+  public final class BulkLoad implements AutoCloseable {
+    private final boolean[] open;
+
+    private BulkLoad(final int[] trees) {
+      this.open = new boolean[treeIds.size()];
+      for (final int t : trees) {
+        if (!open[t]) {
+          open[t] = true;
+          bulkLoads.incrementAndGet(t);
+        }
+      }
+    }
+
+    /** Ends the load of one tree: its bulk writers commit durably again. */
+    public synchronized void end(final int tree) {
+      if (tree < 0 || tree >= open.length || !open[tree]) {
+        throw new IllegalArgumentException("the load was not started with tree " + tree);
+      }
+      open[tree] = false;
+      bulkLoads.decrementAndGet(tree);
+    }
+
+    /** Ends the load of every tree, then makes everything committed so far durable. */
+    @Override
+    public void close() {
+      boolean any = false;
+      synchronized (this) {
+        for (int t = 0; t < open.length; t++) {
+          if (open[t]) {
+            open[t] = false;
+            bulkLoads.decrementAndGet(t);
+            any = true;
+          }
+        }
+      }
+      if (any && !closed.get()) {
+        checkpointSync();
+      }
+    }
+  }
+
+  public BulkLoad startBulkLoad(final int... trees) {
+    throwIfClosed();
+    return new BulkLoad(trees);
+  }
+
+  /**
+   * Loads sorted entries into a tree. The entries stay in memory while the bulk writers hold less
+   * than {@link #BULK_HEAP_BYTES} between them, and are committed as a run of the buffer, like a
+   * commit's operations. Past that, the writer builds a tree of its own in pages: during a bulk
+   * load its entries are read back into the buffer at commit, otherwise the built tree is merged
+   * into the tree directly. Outside a bulk load of the tree, the entries are durable when commit
+   * returns.
+   */
   public final class BulkWriter implements AutoCloseable {
     private final int tree;
-    private final BTree.Builder builder;
+    private final List<byte[]> keys = new ArrayList<>();
+    private final List<byte[]> vals = new ArrayList<>();
+    private byte[] lastKey;
+    private long held;
+    private BTree.Builder builder; // once spilled to pages
     private final List<long[]> allocated = new ArrayList<>();
-    private final Staging bulkStaging = new Staging(file);
+    private Staging bulkStaging;
     private boolean done;
 
     private BulkWriter(final int tree) {
       this.tree = tree;
-      this.builder =
-          btree.builder(
-              new BTree.Alloc() {
-                @Override
-                public long allocate(final int pages) {
-                  synchronized (free) {
-                    final long pid = free.allocate(pages);
-                    allocated.add(new long[] {pid, pages});
-                    return pid;
-                  }
-                }
+    }
 
-                @Override
-                public void free(final long pid, final int pages) {
-                  synchronized (free) {
-                    free.free(pid, pages, captured, 0);
-                  }
-                }
+    private BTree.Builder newBuilder() {
+      final Staging stage = new Staging(file);
+      bulkStaging = stage;
+      return btree.builder(
+          new BTree.Alloc() {
+            @Override
+            public long allocate(final int pages) {
+              synchronized (free) {
+                final long pid = free.allocate(pages);
+                allocated.add(new long[] {pid, pages});
+                return pid;
+              }
+            }
 
-                @Override
-                public MemorySegment stage(final long pid, final int pages) {
-                  return bulkStaging.stage(pid, pages);
-                }
+            @Override
+            public void free(final long pid, final int pages) {
+              synchronized (free) {
+                free.free(pid, pages, captured, 0);
+              }
+            }
 
-                @Override
-                public void safePoint() {
-                  // the built pages go out as they fill up, not all at the end (only where no
-                  // staged page is still being filled)
-                  if (bulkStaging.stagedPages() >= STAGE_FLUSH_PAGES) {
-                    bulkStaging.flush(false);
-                  }
-                }
+            @Override
+            public MemorySegment stage(final long pid, final int pages) {
+              return stage.stage(pid, pages);
+            }
 
-                @Override
-                public MemorySegment staged(final long pid) {
-                  return bulkStaging.staged(pid);
-                }
-              });
+            @Override
+            public void safePoint() {
+              // the built pages go out as they fill up, not all at the end (only where no
+              // staged page is still being filled)
+              if (stage.stagedPages() >= STAGE_FLUSH_PAGES) {
+                stage.flush(false);
+              }
+            }
+
+            @Override
+            public MemorySegment staged(final long pid) {
+              return stage.staged(pid);
+            }
+          });
     }
 
     public void put(final byte[] key, final byte[] value) {
+      if (done) {
+        throw new IllegalStateException("the bulk writer is committed or rolled back");
+      }
+      final byte[] stored = encoded[tree] ? ValueCodec.encode(value) : value;
       addToFilter(tree, key); // before the commit publishes it
-      builder.add(key, encoded[tree] ? ValueCodec.encode(value) : value);
+      if (builder == null) {
+        if (lastKey != null && Arrays.compareUnsigned(key, lastKey) <= 0) {
+          throw new IllegalArgumentException("keys must be added in increasing order");
+        }
+        final long size = key.length + stored.length + Runs.ENTRY_OVERHEAD;
+        if (bulkHeld.addAndGet(size) <= BULK_HEAP_BYTES) {
+          keys.add(key);
+          vals.add(stored);
+          lastKey = key;
+          held += size;
+          return;
+        }
+        bulkHeld.addAndGet(-size);
+        spill();
+      }
+      builder.add(key, stored);
+    }
+
+    // from here on the entries go to pages
+    private void spill() {
+      builder = newBuilder();
+      for (int i = 0; i < keys.size(); i++) {
+        builder.add(keys.get(i), vals.get(i));
+      }
+      release();
+    }
+
+    private void release() {
+      keys.clear();
+      vals.clear();
+      lastKey = null;
+      bulkHeld.addAndGet(-held);
+      held = 0;
     }
 
     public void commit() {
@@ -904,8 +1041,59 @@ public final class PageStore implements AutoCloseable {
         return;
       }
       done = true;
-      final long built = builder.finish();
-      bulkStaging.flush();
+      final BTree.Ops ops;
+      if (builder == null) {
+        final int n = keys.size();
+        ops = new BTree.Ops(keys.toArray(new byte[n][]), vals.toArray(new byte[n][]), n);
+        release();
+      } else {
+        final long built = builder.finish();
+        bulkStaging.flush();
+        if (!bulkLoading(tree)) {
+          mergeBuilt(built);
+          return;
+        }
+        ops = readBack(built);
+      }
+      java.util.concurrent.Future<?> durable = null;
+      writeLock.lock();
+      try {
+        throwIfClosed();
+        if (ops.size() > 0) {
+          bufferRun(tree, ops);
+        }
+        if (bulkLoading(tree)) {
+          maybeCheckpoint();
+        } else {
+          durable = captureCheckpoint();
+        }
+      } finally {
+        writeLock.unlock();
+      }
+      if (durable != null) {
+        awaitUninterruptibly(durable);
+      }
+    }
+
+    // the entries of the built tree, whose pages are free again: no one else ever saw them
+    private BTree.Ops readBack(final long built) {
+      final List<byte[]> ks = new ArrayList<>();
+      final List<byte[]> vs = new ArrayList<>();
+      if (built != 0) {
+        final Cursor c = new Cursor(btree, built).first();
+        while (c.isValid()) {
+          ks.add(c.key());
+          vs.add(c.value());
+          c.next();
+        }
+      }
+      freeAllocated();
+      final int n = ks.size();
+      return new BTree.Ops(ks.toArray(new byte[n][]), vs.toArray(new byte[n][]), n);
+    }
+
+    // merges the built tree into the existing one in chunks, publishes once, made durable
+    private void mergeBuilt(final long built) {
       final java.util.concurrent.Future<?> durable;
       writeLock.lock();
       try {
@@ -917,22 +1105,21 @@ public final class PageStore implements AutoCloseable {
           roots[tree] = built;
           publishRoots(version, roots);
         } else if (built != 0) {
-          // merge the built tree into the existing one in chunks, publish once
           final VersionAlloc alloc = new VersionAlloc(version);
           final Cursor c = new Cursor(btree, built).first();
           long root = roots[tree];
           final int chunk = 65536;
-          final byte[][] keys = new byte[chunk][];
-          final byte[][] vals = new byte[chunk][];
+          final byte[][] ks = new byte[chunk][];
+          final byte[][] vs = new byte[chunk][];
           while (c.isValid()) {
             int n = 0;
             while (c.isValid() && n < chunk) {
-              keys[n] = c.key();
-              vals[n] = c.value();
+              ks[n] = c.key();
+              vs[n] = c.value();
               n++;
               c.next();
             }
-            root = btree.apply(root, new BTree.Ops(keys, vals, n), alloc);
+            root = btree.apply(root, new BTree.Ops(ks, vs, n), alloc);
             // the next chunk reads the pages this one wrote: they must be in the file first.
             // They stay unreachable from the published root until the merge is published.
             staging.flush();
@@ -950,16 +1137,22 @@ public final class PageStore implements AutoCloseable {
       awaitUninterruptibly(durable);
     }
 
-    public void rollback() {
-      if (done) {
-        return;
-      }
-      done = true;
+    private void freeAllocated() {
       synchronized (free) {
         for (final long[] a : allocated) {
           free.free(a[0], (int) a[1], captured, 0);
         }
       }
+      allocated.clear();
+    }
+
+    public void rollback() {
+      if (done) {
+        return;
+      }
+      done = true;
+      release();
+      freeAllocated();
     }
 
     @Override

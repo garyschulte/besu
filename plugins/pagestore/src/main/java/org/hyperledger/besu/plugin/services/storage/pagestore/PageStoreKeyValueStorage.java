@@ -15,6 +15,7 @@
 package org.hyperledger.besu.plugin.services.storage.pagestore;
 
 import org.hyperledger.besu.plugin.services.exception.StorageException;
+import org.hyperledger.besu.plugin.services.storage.SegmentBulkLoad;
 import org.hyperledger.besu.plugin.services.storage.SegmentIdentifier;
 import org.hyperledger.besu.plugin.services.storage.SegmentedKeyValueStorageTransaction;
 import org.hyperledger.besu.plugin.services.storage.SnappableKeyValueStorage;
@@ -35,6 +36,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.Spliterator;
 import java.util.Spliterators;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -146,6 +148,33 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
   @Override
   public SegmentedKeyValueStorageTransaction startTransaction() throws StorageException {
     return new Transaction();
+  }
+
+  /**
+   * Until the load ends for a segment, its sorted writers commit without making their entries
+   * durable: the next checkpoint does. A crash meanwhile can lose them while it keeps later
+   * commits, which suits a sync that clears the segments when it starts over. Closing the load
+   * makes everything committed durable.
+   */
+  @Override
+  public SegmentBulkLoad startBulkLoad(final List<SegmentIdentifier> segmentIdentifiers) {
+    final int[] trees = segmentIdentifiers.stream().mapToInt(this::tree).toArray();
+    final PageStore.BulkLoad load = store.startBulkLoad(trees);
+    return new SegmentBulkLoad() {
+      @Override
+      public CompletableFuture<Void> end(final SegmentIdentifier segment) {
+        if (!segmentIdentifiers.contains(segment)) {
+          throw new IllegalArgumentException("the load was not started with " + segment.getName());
+        }
+        load.end(tree(segment));
+        return CompletableFuture.completedFuture(null);
+      }
+
+      @Override
+      public void close() {
+        load.close();
+      }
+    };
   }
 
   @Override

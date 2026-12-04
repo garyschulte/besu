@@ -29,7 +29,7 @@ final class Runs {
   static final byte[] MISSING = new byte[0];
 
   // per entry: the key and value arrays' headers and the references to them, roughly
-  private static final int ENTRY_OVERHEAD = 64;
+  static final int ENTRY_OVERHEAD = 64;
 
   static final Runs EMPTY = new Runs(new BTree.Ops[0], 0);
 
