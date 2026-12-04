@@ -200,7 +200,19 @@ public final class PageStore implements AutoCloseable {
             t.setDaemon(true);
             return t;
           });
+  // the apply of the newest checkpoint: once done, the next checkpoint may start
   private java.util.concurrent.Future<?> inflight;
+  // the fsync and meta write of a checkpoint run here, while the next checkpoint applies
+  private final java.util.concurrent.ExecutorService syncer =
+      java.util.concurrent.Executors.newSingleThreadExecutor(
+          r -> {
+            final Thread t = new Thread(r, "pagestore-sync");
+            t.setDaemon(true);
+            return t;
+          });
+  // completes once the newest checkpoint started is durable
+  private java.util.concurrent.CompletableFuture<Void> durable =
+      java.util.concurrent.CompletableFuture.completedFuture(null);
   // threads that read the leaves an apply is about to rewrite into the page cache, ahead of it
   private static final int PREFETCH_THREADS = Integer.getInteger("pagestore.prefetchThreads", 32);
   // operations applied per step: the next step's leaves are read while this one is applied
@@ -1190,7 +1202,7 @@ public final class PageStore implements AutoCloseable {
       if (activeBytes < 2 * config.checkpointBytes()) {
         return;
       }
-      awaitInflight();
+      awaitApplied();
     }
     startCheckpoint();
   }
@@ -1214,7 +1226,7 @@ public final class PageStore implements AutoCloseable {
   private java.util.concurrent.Future<?> captureCheckpoint() {
     awaitInflight();
     startCheckpoint();
-    return inflight;
+    return durable;
   }
 
   private static void awaitUninterruptibly(final java.util.concurrent.Future<?> f) {
@@ -1237,7 +1249,14 @@ public final class PageStore implements AutoCloseable {
     }
   }
 
+  /** Waits until no checkpoint is applying or being made durable. */
   private void awaitInflight() {
+    awaitApplied();
+    awaitUninterruptibly(durable);
+  }
+
+  /** Waits until no checkpoint is applying; the newest may still be being made durable. */
+  private void awaitApplied() {
     if (inflight != null) {
       // an interrupted caller still waits: the checkpoint it asked for must be durable
       boolean interrupted = false;
@@ -1284,7 +1303,20 @@ public final class PageStore implements AutoCloseable {
     final long frozenBytes = activeBytes;
     activeBytes = 0;
     lastCheckpointNanos = System.nanoTime();
-    inflight = checkpointer.submit(() -> applyAndCheckpoint(frozen, frozenBytes, walSeq));
+    final java.util.concurrent.CompletableFuture<Void> previous = durable;
+    final java.util.concurrent.CompletableFuture<Void> made =
+        new java.util.concurrent.CompletableFuture<>();
+    durable = made;
+    inflight =
+        checkpointer.submit(
+            () -> {
+              try {
+                applyAndCheckpoint(frozen, frozenBytes, walSeq, previous, made);
+              } catch (final Throwable e) {
+                made.completeExceptionally(e);
+                throw e;
+              }
+            });
   }
 
   /**
@@ -1350,7 +1382,18 @@ public final class PageStore implements AutoCloseable {
   }
 
   /** The background part of a checkpoint (see {@link #startCheckpoint}). */
-  private void applyAndCheckpoint(final Roots frozen, final long frozenBytes, final long walSeq) {
+  /**
+   * Applies a checkpoint's frozen commits and publishes them, then hands the fsync and the meta
+   * write to the sync thread once the previous checkpoint is durable: the next checkpoint applies
+   * while this one is forced, one of each at a time. Pages freed here become reusable only once
+   * later checkpoints are durable, so the next apply writes no page a durable meta refers to.
+   */
+  private void applyAndCheckpoint(
+      final Roots frozen,
+      final long frozenBytes,
+      final long walSeq,
+      final java.util.concurrent.CompletableFuture<Void> previous,
+      final java.util.concurrent.CompletableFuture<Void> made) {
     final long t0 = System.nanoTime();
     // apply the frozen commits; nothing reachable points at the new pages until the publish
     final long[] roots = frozen.roots.clone();
@@ -1405,27 +1448,44 @@ public final class PageStore implements AutoCloseable {
     writeLongs(flPid, words);
     lastFreelistPid = flPid;
     lastFreelistPages = flPages;
-    final int chunks = file.sync();
+    final long applied = frozen.seq;
+    final long applyMs = (t1 - t0) / 1_000_000;
+    final long frozenOps = ops;
+    // one fsync at a time, in order: this checkpoint's meta must follow the previous one's
     final long t2 = System.nanoTime();
-    writeMeta(seq, frozen.seq, roots, nextPid, flPid, flPages, words.length, walSeq);
-    LOG.info(
-        "checkpoint {}: {} ops ({} MB buffered) applied in {} ms, {} pages in {} chunk files,"
-            + " fsync {} ms, meta {} ms",
-        seq,
-        ops,
-        frozenBytes >> 20,
-        (t1 - t0) / 1_000_000,
-        pages,
-        chunks,
-        (t2 - t1) / 1_000_000,
-        (System.nanoTime() - t2) / 1_000_000);
-    synchronized (free) {
-      completed++;
-    }
-    // the older meta page still refers to its WAL files
-    wal.deleteBefore(olderMetaWalSeq);
-    olderMetaWalSeq = metaWalSeq;
-    metaWalSeq = walSeq;
+    previous.join();
+    final long waitMs = (System.nanoTime() - t2) / 1_000_000;
+    syncer.execute(
+        () -> {
+          try {
+            final long t3 = System.nanoTime();
+            final int chunks = file.sync();
+            final long t4 = System.nanoTime();
+            writeMeta(seq, applied, roots, nextPid, flPid, flPages, words.length, walSeq);
+            LOG.info(
+                "checkpoint {}: {} ops ({} MB buffered) applied in {} ms, {} pages in {} chunk"
+                    + " files, waited {} ms for the previous fsync, fsync {} ms, meta {} ms",
+                seq,
+                frozenOps,
+                frozenBytes >> 20,
+                applyMs,
+                pages,
+                chunks,
+                waitMs,
+                (t4 - t3) / 1_000_000,
+                (System.nanoTime() - t4) / 1_000_000);
+            synchronized (free) {
+              completed++;
+            }
+            // the older meta page still refers to its WAL files
+            wal.deleteBefore(olderMetaWalSeq);
+            olderMetaWalSeq = metaWalSeq;
+            metaWalSeq = walSeq;
+            made.complete(null);
+          } catch (final Throwable e) {
+            made.completeExceptionally(e);
+          }
+        });
   }
 
   private void writeLongs(final long pid, final long[] values) {
@@ -1733,6 +1793,7 @@ public final class PageStore implements AutoCloseable {
       checkpointSync();
       saveFilters();
       checkpointer.shutdown();
+      syncer.shutdown();
       if (prefetcher != null) {
         prefetcher.shutdown();
       }
