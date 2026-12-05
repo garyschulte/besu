@@ -495,7 +495,7 @@ class PageStoreModelTest {
     store.commit(b);
     final PageStore.BulkLoad load = store.startBulkLoad(0);
     // one writer small enough to stay in memory, one that spills to pages, one rolled back
-    for (final int entries : new int[] {3000, 40_000}) {
+    for (final int entries : new int[] {300, 40_000}) {
       final TreeMap<Key, byte[]> add = new TreeMap<>();
       for (int i = 0; i < entries; i++) {
         final byte[] v = new byte[100];
@@ -539,6 +539,128 @@ class PageStoreModelTest {
       assertThat(c.isValid()).isFalse();
     }
     store.close();
+  }
+
+  @Test
+  void bulkTreesGoIntoTheirGapsAsTheyAre() throws Exception {
+    for (final int pageSize : new int[] {4096, 16384}) {
+      PageStore store = open(pageSize);
+      final Random r = new Random(11 + pageSize);
+      final TreeMap<Key, byte[]> model = new TreeMap<>();
+      // keys 1000 apart, with gaps for the bulk writers, some across leaf boundaries; a gap
+      // crosses a digit, so a separator between two leaves can lie inside a bulk tree's range
+      final int regions = 400;
+      final Batch base = new Batch(TREES.size());
+      for (int i = 0; i < regions; i++) {
+        final byte[] v = randomValue(r);
+        base.put(0, gkey(i * 1000 + 500), v);
+        model.put(new Key(gkey(i * 1000 + 500)), v);
+      }
+      store.commit(base);
+      store.checkpointSync();
+      final PageStore.BulkLoad load = store.startBulkLoad(0);
+      final List<Integer> gaps = new ArrayList<>();
+      for (int i = 0; i < regions - 1; i++) {
+        gaps.add(i);
+      }
+      java.util.Collections.shuffle(gaps, r);
+      for (int n = 0; n < gaps.size(); n++) {
+        final int gap = gaps.get(n);
+        // most fill part of their gap; some spill over into the next region's key, or into a
+        // gap filled before: those are merged instead
+        final boolean overlap = r.nextInt(10) == 0;
+        final int from = gap * 1000 + 501 + r.nextInt(100);
+        final int count = overlap ? 1200 : 300 + r.nextInt(500);
+        final int to = Math.min(from + count, (regions - 1) * 1000 + 1499);
+        try (PageStore.BulkWriter w = store.bulkWriter(0)) {
+          for (int k = from; k < to; k++) {
+            final byte[] v = new byte[100 + r.nextInt(200)];
+            r.nextBytes(v);
+            w.put(gkey(k), v);
+            model.put(new Key(gkey(k)), v);
+          }
+          w.commit();
+        }
+        if (n % 9 == 0) {
+          // newer commits over and around a graft not in the pages yet
+          final Batch later = new Batch(TREES.size());
+          for (int k = from; k < to; k += 37) {
+            if (r.nextBoolean()) {
+              later.delete(0, gkey(k));
+              model.remove(new Key(gkey(k)));
+            } else {
+              final byte[] v = randomValue(r);
+              later.put(0, gkey(k), v);
+              model.put(new Key(gkey(k)), v);
+            }
+          }
+          store.commit(later);
+        }
+        if (n % 60 == 0) {
+          verifyTree(store, model);
+        }
+        if (n % 50 == 49) {
+          store.checkpointSync();
+        }
+      }
+      verifyTree(store, model);
+      load.close();
+      verifyTree(store, model);
+      final long[] counts = store.graftCounts();
+      assertThat(counts[0]).as("grafted").isGreaterThan(300);
+      assertThat(counts[2]).as("refused").isGreaterThan(0);
+      // the grafts are durable once the load is closed
+      simulateCrash(store);
+      store = open(pageSize);
+      verifyTree(store, model);
+      store.close();
+      deleteAll(dir);
+    }
+  }
+
+  // fixed width: numeric order is key order
+  private static byte[] gkey(final int i) {
+    return String.format("g%09d", i).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+  }
+
+  private static void verifyTree(final PageStore store, final TreeMap<Key, byte[]> model) {
+    for (final Map.Entry<Key, byte[]> e : model.entrySet()) {
+      assertThat(store.get(0, e.getKey().b)).isEqualTo(e.getValue());
+    }
+    try (PageStore.View v = store.view()) {
+      final KeyCursor c = v.cursor(0).first();
+      for (final Map.Entry<Key, byte[]> e : model.entrySet()) {
+        assertThat(c.isValid()).isTrue();
+        assertThat(c.key()).isEqualTo(e.getKey().b);
+        assertThat(c.value()).isEqualTo(e.getValue());
+        c.next();
+      }
+      assertThat(c.isValid()).isFalse();
+      final KeyCursor back = v.cursor(0).last();
+      for (final Key k : model.descendingKeySet()) {
+        assertThat(back.isValid()).isTrue();
+        assertThat(back.key()).isEqualTo(k.b);
+        back.prev();
+      }
+      assertThat(back.isValid()).isFalse();
+      // nearest lookups in and around every region
+      for (int i = 0; i < 400 * 1000; i += 397) {
+        final Map.Entry<Key, byte[]> ge = model.ceilingEntry(new Key(gkey(i)));
+        final KeyCursor g = v.cursor(0).seekGE(gkey(i));
+        if (ge == null) {
+          assertThat(g.isValid()).isFalse();
+        } else {
+          assertThat(g.key()).isEqualTo(ge.getKey().b);
+        }
+        final Map.Entry<Key, byte[]> le = model.floorEntry(new Key(gkey(i)));
+        final KeyCursor l = v.cursor(0).seekLE(gkey(i));
+        if (le == null) {
+          assertThat(l.isValid()).isFalse();
+        } else {
+          assertThat(l.key()).isEqualTo(le.getKey().b);
+        }
+      }
+    }
   }
 
   @Test

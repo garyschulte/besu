@@ -350,6 +350,58 @@ public final class BTree {
     return w.finishRoot(res);
   }
 
+  /**
+   * A tree built apart from the others, with the keys from first to last, to be put into another
+   * tree as it is: its leaves become leaves of that tree, and only its branch pages go.
+   */
+  record Graft(byte[] first, byte[] last, long root, List<Node> leaves) {}
+
+  /**
+   * Puts the leaves of g into the tree at root, in place, and returns the new root, or -1 when the
+   * tree holds a key from g.first to g.last, in which case nothing was written or freed. Only the
+   * leaf g goes into and the branches above it are rewritten; g's branch pages are freed.
+   */
+  long graft(final long root, final Graft g, final Alloc alloc) {
+    if (root == 0) {
+      return g.root();
+    }
+    final Writer w = new Writer(alloc);
+    final List<Node> res = w.graftNode(root, g);
+    if (res == null) {
+      return -1;
+    }
+    final long r = w.finishRoot(res);
+    freeBranches(g.root(), alloc);
+    return r;
+  }
+
+  /** Frees the branch pages of the tree at root, not its leaves. */
+  private void freeBranches(final long root, final Alloc alloc) {
+    final MemorySegment s = file.segment(root);
+    final long p = file.offset(root);
+    if (s.get(BYTE, p) != BRANCH) {
+      return;
+    }
+    final int cnt = Pages.count(s, p);
+    for (int i = -1; i < cnt; i++) {
+      freeBranches(Pages.branchChild(s, p, i), alloc);
+    }
+    alloc.free(root, 1);
+  }
+
+  /** The smallest key of the subtree at pid. */
+  private byte[] minKey(final long pid) {
+    long at = pid;
+    while (true) {
+      final MemorySegment s = file.segment(at);
+      final long p = file.offset(at);
+      if (s.get(BYTE, p) != BRANCH) {
+        return readKey(s, p, 0);
+      }
+      at = Pages.leftmost(s, p);
+    }
+  }
+
   /** Frees every page of the tree, overflow runs included. */
   public void freeTree(final long root, final Alloc alloc) {
     if (root == 0) {
@@ -548,7 +600,27 @@ public final class BTree {
         prefix = key.length;
       }
       b.addNew(key, value);
+      if (firstKey == null) {
+        firstKey = key;
+      }
       lastKey = key;
+    }
+
+    private byte[] firstKey;
+
+    /** The smallest key added, or null. */
+    public byte[] firstKey() {
+      return firstKey;
+    }
+
+    /** The largest key added, or null. */
+    public byte[] lastKey() {
+      return lastKey;
+    }
+
+    /** The leaves written so far, in key order, the first without a separator. */
+    List<Node> leaves() {
+      return leaves;
     }
 
     private int prefix;
@@ -1211,6 +1283,113 @@ public final class BTree {
         return EMPTY;
       }
       return packBranch(entries);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // A graft descends by its first key. A separator of the branches above can lie in its
+    // range although no key does: separators are the shortest keys between two neighbours.
+    // Such a separator only lies at the child right after the one descended into, where it
+    // is raised above the graft's last key; below, every separator is under the first key.
+    // Nothing is written until the leaf is known to have no key in the range.
+    // -----------------------------------------------------------------------------------
+
+    List<Node> graftNode(final long pid, final Graft g) {
+      final MemorySegment s = file.segment(pid);
+      final long p = file.offset(pid);
+      return s.get(BYTE, p) == BRANCH ? graftBranch(pid, s, p, g) : graftLeaf(pid, s, p, g);
+    }
+
+    private List<Node> graftBranch(
+        final long pid, final MemorySegment s, final long p, final Graft g) {
+      final int cnt = Pages.count(s, p);
+      final int c = Pages.branchSearch(s, p, g.first(), Pages.head(g.first()));
+      final int cl = Pages.branchSearch(s, p, g.last(), Pages.head(g.last()));
+      byte[] raised = null;
+      if (cl != c) {
+        if (cl != c + 1) {
+          return null; // a child lies wholly in the range
+        }
+        final byte[] min = minKey(Pages.branchChild(s, p, c + 1));
+        if (Arrays.compareUnsigned(min, g.last()) <= 0) {
+          return null;
+        }
+        raised = separator(g.last(), min);
+      }
+      final List<Node> res = graftNode(Pages.branchChild(s, p, c), g);
+      if (res == null) {
+        return null;
+      }
+      final List<Node> entries = new ArrayList<>(cnt + res.size() + 1);
+      for (int i = -1; i < cnt; i++) {
+        final byte[] sep;
+        if (i < 0) {
+          sep = null;
+        } else if (i == c + 1 && raised != null) {
+          sep = raised;
+        } else {
+          final long slot = Pages.branchSlot(p, i);
+          sep =
+              Pages.copyBytes(
+                  s, p + (s.get(SHORT, slot) & 0xFFFF), s.get(SHORT, slot + 2) & 0xFFFF);
+        }
+        if (i == c) {
+          entries.add(new Node(sep, res.get(0).pid));
+          for (int k = 1; k < res.size(); k++) {
+            entries.add(res.get(k));
+          }
+        } else {
+          entries.add(new Node(sep, Pages.branchChild(s, p, i)));
+        }
+      }
+      alloc.free(pid, 1);
+      return packBranch(entries);
+    }
+
+    // the leaf splits around the graft's leaves; a part that is the whole leaf stays as it is
+    private List<Node> graftLeaf(
+        final long pid, final MemorySegment s, final long p, final Graft g) {
+      final int cnt = Pages.count(s, p);
+      final int pos = Pages.leafSearch(s, p, g.first());
+      if (pos >= 0) {
+        return null;
+      }
+      final int ins = -pos - 1;
+      if (ins < cnt && Pages.compareLeafKey(g.last(), s, p, ins) >= 0) {
+        return null;
+      }
+      final List<Node> out = new ArrayList<>(g.leaves().size() + 2);
+      if (ins > 0) {
+        out.add(new Node(null, ins == cnt ? pid : copyLeaf(s, p, 0, ins)));
+      }
+      final List<Node> leaves = g.leaves();
+      out.add(
+          new Node(
+              ins > 0 ? separator(readKey(s, p, ins - 1), g.first()) : null, leaves.get(0).pid));
+      for (int k = 1; k < leaves.size(); k++) {
+        out.add(leaves.get(k));
+      }
+      if (ins < cnt) {
+        out.add(
+            new Node(
+                separator(g.last(), readKey(s, p, ins)),
+                ins == 0 ? pid : copyLeaf(s, p, ins, cnt)));
+      }
+      if (ins > 0 && ins < cnt) {
+        alloc.free(pid, 1);
+      }
+      return out;
+    }
+
+    /** Writes the entries [from, to) of a leaf to a new leaf. */
+    private long copyLeaf(final MemorySegment s, final long p, final int from, final int to) {
+      final LeafBuf b = leaf;
+      b.reset();
+      for (int i = from; i < to; i++) {
+        b.addExisting(s, p, i);
+      }
+      final long pid = writeLeaf(b, 0, b.size);
+      b.reset();
+      return pid;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

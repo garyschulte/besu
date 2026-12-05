@@ -126,6 +126,44 @@ final class FreeSpace {
     return allocateFresh(n);
   }
 
+  /**
+   * Allocates a run of contiguous pages for a writer to fill in order, so that its pages go out in
+   * large writes: up to max pages from a free run of at least min, else max at the end of the file.
+   * Returns the first page; the length is in out[0].
+   */
+  long allocateRun(final int min, final int max, final int[] out) {
+    if (reusablePages >= min) {
+      int i = reusable.nextSetBit(lowWater == Integer.MAX_VALUE ? 0 : lowWater);
+      for (int tries = 0; i >= 0 && tries < 4096; tries++) {
+        final int end = reusable.nextClearBit(i);
+        if (end - i >= min) {
+          final int n = Math.min(max, end - i);
+          reusable.clear(i, i + n);
+          reusablePages -= n;
+          bornSinceCapture.set(i, i + n);
+          reused(i, n);
+          out[0] = n;
+          return i;
+        }
+        i = reusable.nextSetBit(end);
+      }
+    }
+    out[0] = max;
+    return allocateFresh(max);
+  }
+
+  /** Gives back pages allocated and never written: reusable right away. */
+  void unallocate(final long start, final int n) {
+    if (n <= 0) {
+      return;
+    }
+    final int s = (int) start;
+    reusable.set(s, s + n);
+    reusablePages += n;
+    lowWater = Math.min(lowWater, s);
+    bornSinceCapture.clear(s, s + n);
+  }
+
   /** Allocates n pages at the end of the file, never from the free pages. */
   long allocateFresh(final int n) {
     final long start = nextPid;

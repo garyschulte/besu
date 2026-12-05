@@ -30,7 +30,8 @@ final class MergedCursor implements KeyCursor {
 
   private final BTree.Ops[] runs; // newest first
   private final int[] pos;
-  private final Cursor tree; // the oldest source
+  // the oldest sources: the pages, and trees not in them yet, none holding a key another holds
+  private final Cursor[] trees;
   private final boolean encoded;
 
   private boolean valid;
@@ -38,11 +39,16 @@ final class MergedCursor implements KeyCursor {
   private byte[] key;
   private byte[] value; // as stored, for a run's entry
   private boolean valueFromTree;
+  private int valueTree;
 
   MergedCursor(final BTree.Ops[] runs, final Cursor tree, final boolean encoded) {
+    this(runs, new Cursor[] {tree}, encoded);
+  }
+
+  MergedCursor(final BTree.Ops[] runs, final Cursor[] trees, final boolean encoded) {
     this.runs = runs;
     this.pos = new int[runs.length];
-    this.tree = tree;
+    this.trees = trees;
     this.encoded = encoded;
   }
 
@@ -57,7 +63,9 @@ final class MergedCursor implements KeyCursor {
       final int s = Runs.search(runs[i], k);
       pos[i] = s >= 0 ? s : -s - 1;
     }
-    tree.seekGE(k);
+    for (final Cursor tree : trees) {
+      tree.seekGE(k);
+    }
     forward = true;
     settleForward();
     return this;
@@ -69,7 +77,9 @@ final class MergedCursor implements KeyCursor {
       final int s = Runs.search(runs[i], k);
       pos[i] = s >= 0 ? s : -s - 2;
     }
-    tree.seekLE(k);
+    for (final Cursor tree : trees) {
+      tree.seekLE(k);
+    }
     forward = false;
     settleBackward();
     return this;
@@ -78,7 +88,9 @@ final class MergedCursor implements KeyCursor {
   @Override
   public KeyCursor first() {
     Arrays.fill(pos, 0);
-    tree.first();
+    for (final Cursor tree : trees) {
+      tree.first();
+    }
     forward = true;
     settleForward();
     return this;
@@ -89,7 +101,9 @@ final class MergedCursor implements KeyCursor {
     for (int i = 0; i < runs.length; i++) {
       pos[i] = runs[i].size() - 1;
     }
-    tree.last();
+    for (final Cursor tree : trees) {
+      tree.last();
+    }
     forward = false;
     settleBackward();
     return this;
@@ -107,9 +121,11 @@ final class MergedCursor implements KeyCursor {
         final int s = Runs.search(runs[i], at);
         pos[i] = s >= 0 ? s + 1 : -s - 1;
       }
-      tree.seekGE(at);
-      if (tree.isValid() && tree.compareKeyTo(at) == 0) {
-        tree.next();
+      for (final Cursor tree : trees) {
+        tree.seekGE(at);
+        if (tree.isValid() && tree.compareKeyTo(at) == 0) {
+          tree.next();
+        }
       }
       forward = true;
     } else {
@@ -130,9 +146,11 @@ final class MergedCursor implements KeyCursor {
         final int s = Runs.search(runs[i], at);
         pos[i] = s >= 0 ? s - 1 : -s - 2;
       }
-      tree.seekLE(at);
-      if (tree.isValid() && tree.compareKeyTo(at) == 0) {
-        tree.prev();
+      for (final Cursor tree : trees) {
+        tree.seekLE(at);
+        if (tree.isValid() && tree.compareKeyTo(at) == 0) {
+          tree.prev();
+        }
       }
       forward = false;
     } else {
@@ -149,11 +167,13 @@ final class MergedCursor implements KeyCursor {
         pos[i] = fwd ? p + 1 : p - 1;
       }
     }
-    if (tree.isValid() && tree.compareKeyTo(k) == 0) {
-      if (fwd) {
-        tree.next();
-      } else {
-        tree.prev();
+    for (final Cursor tree : trees) {
+      if (tree.isValid() && tree.compareKeyTo(k) == 0) {
+        if (fwd) {
+          tree.next();
+        } else {
+          tree.prev();
+        }
       }
     }
   }
@@ -189,16 +209,17 @@ final class MergedCursor implements KeyCursor {
           bestKey = k;
         }
       }
-      if (tree.isValid()) {
-        if (best == NONE) {
-          best = TREE;
-        } else {
-          final int c = tree.compareKeyTo(bestKey);
-          if (fwd ? c < 0 : c > 0) {
-            best = TREE;
-          }
+      int bestTree = -1;
+      for (int t = 0; t < trees.length; t++) {
+        final Cursor tree = trees[t];
+        if (!tree.isValid()) {
+          continue;
         }
-        if (best == TREE) {
+        final int c = best == NONE ? -1 : tree.compareKeyTo(bestKey);
+        // on equal keys a run wins, and no two trees hold the same key
+        if (best == NONE || (fwd ? c < 0 : c > 0)) {
+          best = TREE;
+          bestTree = t;
           bestKey = tree.key();
         }
       }
@@ -212,6 +233,7 @@ final class MergedCursor implements KeyCursor {
         valid = true;
         key = bestKey;
         valueFromTree = true;
+        valueTree = bestTree;
         value = null;
         return;
       }
@@ -237,7 +259,7 @@ final class MergedCursor implements KeyCursor {
   @Override
   public byte[] value() {
     if (valueFromTree) {
-      return tree.value();
+      return trees[valueTree].value();
     }
     return encoded ? ValueCodec.decode(value) : value;
   }

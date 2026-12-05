@@ -31,18 +31,69 @@ final class Runs {
   // per entry: the key and value arrays' headers and the references to them, roughly
   static final int ENTRY_OVERHEAD = 64;
 
-  static final Runs EMPTY = new Runs(new BTree.Ops[0], 0);
+  static final Runs EMPTY = new Runs(new BTree.Ops[0], 0, new BTree.Graft[0]);
 
   private final BTree.Ops[] runs;
   private final long bytes;
+  // trees built apart, in commit order: when one was added, no run nor the pages held a key of its
+  // range, so only the runs added after it can, and those are read first
+  private final BTree.Graft[] grafts;
 
-  private Runs(final BTree.Ops[] runs, final long bytes) {
+  private Runs(final BTree.Ops[] runs, final long bytes, final BTree.Graft[] grafts) {
     this.runs = runs;
     this.bytes = bytes;
+    this.grafts = grafts;
   }
 
   boolean isEmpty() {
-    return runs.length == 0;
+    return runs.length == 0 && grafts.length == 0;
+  }
+
+  int graftCount() {
+    return grafts.length;
+  }
+
+  BTree.Graft graft(final int i) {
+    return grafts[i];
+  }
+
+  /** These runs with a graft added. */
+  Runs addGraft(final BTree.Graft g, final long graftBytes) {
+    final BTree.Graft[] out = Arrays.copyOf(grafts, grafts.length + 1);
+    out[grafts.length] = g;
+    return new Runs(runs, bytes + graftBytes, out);
+  }
+
+  /** The graft whose range holds key, or null. */
+  BTree.Graft graftFor(final byte[] key) {
+    for (final BTree.Graft g : grafts) {
+      if (Arrays.compareUnsigned(key, g.first()) >= 0
+          && Arrays.compareUnsigned(key, g.last()) <= 0) {
+        return g;
+      }
+    }
+    return null;
+  }
+
+  /** Whether a run or a graft holds a key from first to last. */
+  boolean overlaps(final byte[] first, final byte[] last) {
+    for (final BTree.Ops run : runs) {
+      final int i = search(run, first);
+      if (i >= 0) {
+        return true;
+      }
+      final int at = -i - 1;
+      if (at < run.size() && Arrays.compareUnsigned(run.keys()[at], last) <= 0) {
+        return true;
+      }
+    }
+    for (final BTree.Graft g : grafts) {
+      if (Arrays.compareUnsigned(g.last(), first) >= 0
+          && Arrays.compareUnsigned(g.first(), last) <= 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Heap held by the operations, roughly. */
@@ -81,7 +132,7 @@ final class Runs {
     final BTree.Ops[] out = new BTree.Ops[runs.length - keep + 1];
     out[0] = run;
     System.arraycopy(runs, keep, out, 1, runs.length - keep);
-    return new Runs(out, bytes + newerBytes);
+    return new Runs(out, bytes + newerBytes, grafts);
   }
 
   /**

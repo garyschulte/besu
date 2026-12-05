@@ -123,6 +123,33 @@ public final class PageStore implements AutoCloseable {
       return Runs.MISSING;
     }
 
+    /** The graft not in the pages yet whose range holds key, or null. */
+    BTree.Graft graft(final int tree, final byte[] key) {
+      if (tree < active.length && active[tree] != null) {
+        final BTree.Graft g = active[tree].graftFor(key);
+        if (g != null) {
+          return g;
+        }
+      }
+      return tree < frozen.length && frozen[tree] != null ? frozen[tree].graftFor(key) : null;
+    }
+
+    /** The grafts of tree not in the pages yet. */
+    List<BTree.Graft> grafts(final int tree) {
+      final List<BTree.Graft> out = new ArrayList<>();
+      for (final Runs r :
+          new Runs[] {
+            tree < active.length ? active[tree] : null, tree < frozen.length ? frozen[tree] : null
+          }) {
+        if (r != null) {
+          for (int i = 0; i < r.graftCount(); i++) {
+            out.add(r.graft(i));
+          }
+        }
+      }
+      return out;
+    }
+
     /** The buffered runs of tree, newest first. */
     BTree.Ops[] runs(final int tree) {
       final Runs a = tree < active.length ? active[tree] : null;
@@ -534,7 +561,7 @@ public final class PageStore implements AutoCloseable {
     if (b != Runs.MISSING) {
       return b == null ? null : decode(tree, b);
     }
-    return decode(tree, btree.get(r.roots[tree], key));
+    return decode(tree, btree.get(pagesOf(r, tree, key), key));
   }
 
   private boolean has(final Roots r, final int tree, final byte[] key) {
@@ -542,7 +569,13 @@ public final class PageStore implements AutoCloseable {
     if (b != Runs.MISSING) {
       return b != null;
     }
-    return btree.contains(r.roots[tree], key);
+    return btree.contains(pagesOf(r, tree, key), key);
+  }
+
+  /** The root of the pages that hold key in state r: a graft's, if its range holds key. */
+  private static long pagesOf(final Roots r, final int tree, final byte[] key) {
+    final BTree.Graft g = r.hasPending(tree) ? r.graft(tree, key) : null;
+    return g != null ? g.root() : r.roots[tree];
   }
 
   public byte[][] multiGet(final int tree, final List<byte[]> keys) {
@@ -586,7 +619,16 @@ public final class PageStore implements AutoCloseable {
 
     public KeyCursor cursor(final int tree) {
       final Cursor c = new Cursor(btree, roots.roots[tree], encoded[tree]);
-      return roots.hasPending(tree) ? new MergedCursor(roots.runs(tree), c, encoded[tree]) : c;
+      if (!roots.hasPending(tree)) {
+        return c;
+      }
+      final List<BTree.Graft> grafts = roots.grafts(tree);
+      final Cursor[] trees = new Cursor[1 + grafts.size()];
+      trees[0] = c;
+      for (int i = 0; i < grafts.size(); i++) {
+        trees[i + 1] = new Cursor(btree, grafts.get(i).root(), encoded[tree]);
+      }
+      return new MergedCursor(roots.runs(tree), trees, encoded[tree]);
     }
 
     @Override
@@ -619,7 +661,40 @@ public final class PageStore implements AutoCloseable {
     }
   }
 
+  // a writer fills one run of contiguous pages at a time, so that its pages go out in large writes
+  private static final int EXTENT_PAGES = Integer.getInteger("pagestore.extentPages", 256);
+  private static final int EXTENT_MIN_PAGES = Integer.getInteger("pagestore.extentMinPages", 32);
+
+  /** A run of allocated pages handed out in order. Its methods run under the free lock. */
+  private final class Extent {
+    private long next;
+    private long end;
+    private final int[] length = new int[1];
+
+    long allocate(final int pages) {
+      if (EXTENT_PAGES <= 1 || pages > EXTENT_MIN_PAGES) {
+        return free.allocate(pages);
+      }
+      if (end - next < pages) {
+        release();
+        next = free.allocateRun(EXTENT_MIN_PAGES, Math.max(EXTENT_PAGES, EXTENT_MIN_PAGES), length);
+        end = next + length[0];
+      }
+      final long pid = next;
+      next += pages;
+      return pid;
+    }
+
+    /** Gives back the pages not handed out. */
+    void release() {
+      free.unallocate(next, (int) (end - next));
+      next = 0;
+      end = 0;
+    }
+  }
+
   private final class VersionAlloc implements BTree.Alloc {
+    private final Extent extent = new Extent();
     private final long version;
     private final Staging stage;
     // non-null: frees are collected, for a version not known yet
@@ -666,7 +741,14 @@ public final class PageStore implements AutoCloseable {
     public long allocate(final int pages) {
       synchronized (free) {
         pagesSinceCheckpoint += pages;
-        return free.allocate(pages);
+        return extent.allocate(pages);
+      }
+    }
+
+    /** The write is over: the pages of its run it did not use are free again. */
+    void done() {
+      synchronized (free) {
+        extent.release();
       }
     }
 
@@ -827,6 +909,45 @@ public final class PageStore implements AutoCloseable {
     }
   }
 
+  /**
+   * Publishes a tree built by a bulk writer, to be put into the pages by the next checkpoint as it
+   * is, if nothing buffered nor the pages hold a key of its range; returns whether it did. Not in
+   * the write-ahead log. Under the write lock.
+   */
+  private boolean bufferGraft(final int tree, final BTree.Graft g) {
+    final Roots r = readers.enterShort(currentSupplier);
+    try {
+      for (final Runs runs :
+          new Runs[] {
+            tree < r.active.length ? r.active[tree] : null,
+            tree < r.frozen.length ? r.frozen[tree] : null
+          }) {
+        if (runs != null && runs.overlaps(g.first(), g.last())) {
+          return false;
+        }
+      }
+      if (r.roots[tree] != 0) {
+        final Cursor c = new Cursor(btree, r.roots[tree]).seekGE(g.first());
+        if (c.isValid() && c.compareKeyTo(g.last()) <= 0) {
+          return false;
+        }
+      }
+    } finally {
+      readers.exitShort(r);
+    }
+    final Runs[] active = Arrays.copyOf(current.active, treeIds.size());
+    // the heap it holds: its leaves' page ids and separators
+    final long bytes = (long) g.leaves().size() * 64;
+    final Runs prior = active[tree] == null ? Runs.EMPTY : active[tree];
+    active[tree] = prior.addGraft(g, bytes);
+    activeBytes += bytes;
+    synchronized (publishLock) {
+      final Roots c = current;
+      current = new Roots(c.version + 1, c.seq, c.applied, c.roots, active, c.frozen);
+    }
+    return true;
+  }
+
   private void promote() {
     synchronized (free) {
       free.promote(completed, readers.minVersion());
@@ -879,6 +1000,26 @@ public final class PageStore implements AutoCloseable {
    * held entries go into the buffer at commit, without building a tree of their own first.
    */
   private static final long BULK_HEAP_BYTES = Long.getLong("pagestore.bulkHeapMB", 1024) << 20;
+
+  /**
+   * During a bulk load of its tree, a bulk writer holding more than this builds a tree of its own
+   * in pages, which goes into the tree as it is if no other entry lies in its range: written once.
+   */
+  private static final long BULK_GRAFT_BYTES = Long.getLong("pagestore.bulkGraftKB", 512) << 10;
+
+  // bulk writers' trees: put into the pages as they are, merged by a checkpoint after all, and
+  // read back at commit as something held a key of their range
+  private final java.util.concurrent.atomic.AtomicLong grafted =
+      new java.util.concurrent.atomic.AtomicLong();
+  private final java.util.concurrent.atomic.AtomicLong graftsMerged =
+      new java.util.concurrent.atomic.AtomicLong();
+  private final java.util.concurrent.atomic.AtomicLong graftsRefused =
+      new java.util.concurrent.atomic.AtomicLong();
+
+  /** Bulk writers' trees put into the pages as they are, merged instead, and read back instead. */
+  public long[] graftCounts() {
+    return new long[] {grafted.get(), graftsMerged.get(), graftsRefused.get()};
+  }
 
   private final java.util.concurrent.atomic.AtomicLong bulkHeld =
       new java.util.concurrent.atomic.AtomicLong();
@@ -933,6 +1074,12 @@ public final class PageStore implements AutoCloseable {
       }
       if (any && !closed.get()) {
         checkpointSync();
+        LOG.info(
+            "bulk load ended: {} bulk trees went into the pages as they were, {} merged, {} read"
+                + " back",
+            grafted.get(),
+            graftsMerged.get(),
+            graftsRefused.get());
       }
     }
   }
@@ -957,6 +1104,7 @@ public final class PageStore implements AutoCloseable {
     private byte[] lastKey;
     private long held;
     private BTree.Builder builder; // once spilled to pages
+    private final Extent extent = new Extent();
     private final List<long[]> allocated = new ArrayList<>();
     private Staging bulkStaging;
     private boolean done;
@@ -973,7 +1121,7 @@ public final class PageStore implements AutoCloseable {
             @Override
             public long allocate(final int pages) {
               synchronized (free) {
-                final long pid = free.allocate(pages);
+                final long pid = extent.allocate(pages);
                 allocated.add(new long[] {pid, pages});
                 return pid;
               }
@@ -1018,15 +1166,18 @@ public final class PageStore implements AutoCloseable {
           throw new IllegalArgumentException("keys must be added in increasing order");
         }
         final long size = key.length + stored.length + Runs.ENTRY_OVERHEAD;
-        if (bulkHeld.addAndGet(size) <= BULK_HEAP_BYTES) {
+        if (held + size > BULK_GRAFT_BYTES && bulkLoading(tree)) {
+          spill();
+        } else if (bulkHeld.addAndGet(size) <= BULK_HEAP_BYTES) {
           keys.add(key);
           vals.add(stored);
           lastKey = key;
           held += size;
           return;
+        } else {
+          bulkHeld.addAndGet(-size);
+          spill();
         }
-        bulkHeld.addAndGet(-size);
-        spill();
       }
       builder.add(key, stored);
     }
@@ -1061,8 +1212,14 @@ public final class PageStore implements AutoCloseable {
       } else {
         final long built = builder.finish();
         bulkStaging.flush();
+        synchronized (free) {
+          extent.release();
+        }
         if (!bulkLoading(tree)) {
           mergeBuilt(built);
+          return;
+        }
+        if (built != 0 && graft(built)) {
           return;
         }
         ops = readBack(built);
@@ -1084,6 +1241,25 @@ public final class PageStore implements AutoCloseable {
       }
       if (durable != null) {
         awaitUninterruptibly(durable);
+      }
+    }
+
+    // the built tree goes into the tree as it is at the next checkpoint, its pages with it
+    private boolean graft(final long built) {
+      final BTree.Graft g =
+          new BTree.Graft(builder.firstKey(), builder.lastKey(), built, builder.leaves());
+      writeLock.lock();
+      try {
+        throwIfClosed();
+        if (!bufferGraft(tree, g)) {
+          graftsRefused.incrementAndGet();
+          return false;
+        }
+        allocated.clear();
+        maybeCheckpoint();
+        return true;
+      } finally {
+        writeLock.unlock();
       }
     }
 
@@ -1137,6 +1313,7 @@ public final class PageStore implements AutoCloseable {
             staging.flush();
           }
           btree.freeTree(built, alloc);
+          alloc.done();
           staging.flush();
           roots[tree] = root;
           publishRoots(version, roots);
@@ -1164,6 +1341,9 @@ public final class PageStore implements AutoCloseable {
       }
       done = true;
       release();
+      synchronized (free) {
+        extent.release();
+      }
       freeAllocated();
     }
 
@@ -1354,6 +1534,45 @@ public final class PageStore implements AutoCloseable {
   }
 
   /**
+   * Puts a graft into the tree at root as it is; should the tree hold a key of its range after all,
+   * its entries are applied like a commit's and its pages freed.
+   */
+  private long applyGraft(
+      final long root, final BTree.Graft g, final VersionAlloc alloc, final long[] stats) {
+    // the graft descends through pages the apply wrote: they must be in the file
+    applyStaging.flush();
+    final long grafted = btree.graft(root, g, alloc);
+    if (grafted >= 0) {
+      this.grafted.incrementAndGet();
+      stats[0]++;
+      stats[1] += g.leaves().size();
+      // what comes next descends through the pages written here
+      applyStaging.flush();
+      return grafted;
+    }
+    stats[2]++;
+    graftsMerged.incrementAndGet();
+    long r = root;
+    final Cursor c = new Cursor(btree, g.root()).first();
+    final int chunk = 65536;
+    final byte[][] ks = new byte[chunk][];
+    final byte[][] vs = new byte[chunk][];
+    while (c.isValid()) {
+      int n = 0;
+      while (c.isValid() && n < chunk) {
+        ks[n] = c.key();
+        vs[n] = c.value();
+        n++;
+        c.next();
+      }
+      r = btree.apply(r, new BTree.Ops(ks, vs, n), alloc);
+      applyStaging.flush();
+    }
+    btree.freeTree(g.root(), alloc);
+    return r;
+  }
+
+  /**
    * Reads the leaves of ops [lo, hi) of the tree at root into the page cache, on several threads.
    */
   private java.util.concurrent.CompletableFuture<Void> readAhead(
@@ -1400,10 +1619,15 @@ public final class PageStore implements AutoCloseable {
     final Frees frees = new Frees();
     final VersionAlloc alloc = new VersionAlloc(applyStaging, frees);
     long ops = 0;
+    final long[] grafts = new long[3]; // grafted, their leaves, merged instead
     promote();
     try {
       for (int t = 0; t < frozen.frozen.length; t++) {
         if (frozen.frozen[t] != null) {
+          // the grafts first: the runs hold no key of theirs but newer ones
+          for (int i = 0; i < frozen.frozen[t].graftCount(); i++) {
+            roots[t] = applyGraft(roots[t], frozen.frozen[t].graft(i), alloc, grafts);
+          }
           final BTree.Ops merged = frozen.frozen[t].merged();
           ops += merged.size();
           roots[t] = applyWithReadAhead(roots[t], merged, alloc);
@@ -1411,6 +1635,8 @@ public final class PageStore implements AutoCloseable {
       }
     } finally {
       applyStaging.flush();
+      // before the free pages are persisted below
+      alloc.done();
     }
     // publish: a new version, as readers of the earlier ones may visit the pages this drops
     final long version;
@@ -1451,6 +1677,11 @@ public final class PageStore implements AutoCloseable {
     final long applied = frozen.seq;
     final long applyMs = (t1 - t0) / 1_000_000;
     final long frozenOps = ops;
+    final String graftNote =
+        grafts[0] + grafts[2] == 0
+            ? ""
+            : String.format(
+                ", grafted %d trees (%d leaves), merged %d", grafts[0], grafts[1], grafts[2]);
     // one fsync at a time, in order: this checkpoint's meta must follow the previous one's
     final long t2 = System.nanoTime();
     previous.join();
@@ -1463,11 +1694,12 @@ public final class PageStore implements AutoCloseable {
             final long t4 = System.nanoTime();
             writeMeta(seq, applied, roots, nextPid, flPid, flPages, words.length, walSeq);
             LOG.info(
-                "checkpoint {}: {} ops ({} MB buffered) applied in {} ms, {} pages in {} chunk"
+                "checkpoint {}: {} ops ({} MB buffered{}) applied in {} ms, {} pages in {} chunk"
                     + " files, waited {} ms for the previous fsync, fsync {} ms, meta {} ms",
                 seq,
                 frozenOps,
                 frozenBytes >> 20,
+                graftNote,
                 applyMs,
                 pages,
                 chunks,

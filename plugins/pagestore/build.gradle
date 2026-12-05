@@ -122,4 +122,6 @@ tasks.named('test') {
   systemProperty 'pagestore.prefetchThreads', '4'
   // bulk writers hold a few MB at most: small loads stay in memory, bigger ones spill to pages
   systemProperty 'pagestore.bulkHeapMB', '3'
+  // in a bulk load, writers past 64 KB build trees that go into the pages as they are
+  systemProperty 'pagestore.bulkGraftKB', '64'
 }
