@@ -283,7 +283,6 @@ public final class PageStore implements AutoCloseable {
       encoded = new boolean[0];
       roots = new long[0];
       free = new FreeSpace(file, 2);
-      free.onReuse(btree);
       checkpointSeq = 0;
       metaWalSeq = 1;
       olderMetaWalSeq = 1;
@@ -299,7 +298,6 @@ public final class PageStore implements AutoCloseable {
       treeIds = new ArrayList<>(meta.treeIds);
       encoded = meta.encoded.clone();
       free = new FreeSpace(file, meta.nextPid);
-      free.onReuse(btree);
       loadFreelist(meta);
       checkpointSeq = meta.checkpointSeq;
       lastFreelistPid = meta.freelistPid;
@@ -663,9 +661,10 @@ public final class PageStore implements AutoCloseable {
 
   // a writer fills one run of contiguous pages at a time, so that its pages go out in large writes
   private static final int EXTENT_PAGES = Integer.getInteger("pagestore.extentPages", 256);
-  private static final int EXTENT_MIN_PAGES = Integer.getInteger("pagestore.extentMinPages", 32);
+  private static final int EXTENT_MIN_PAGES = 32;
   // free pages, as a share of the file in percent, left scattered while runs come from the end of
-  // the file; past it, the free pages are used one by one
+  // the file; past it, the free pages are used one by one. A bulk load leaves any number scattered:
+  // a sync writes fast first and the head reuses them afterwards, a few pages per block
   private static final int SPARE_PERCENT = Integer.getInteger("pagestore.sparePercent", 5);
 
   /** A run of allocated pages handed out in order. Its methods run under the free lock. */
@@ -680,7 +679,8 @@ public final class PageStore implements AutoCloseable {
       }
       if (end - next < pages) {
         release();
-        final long spare = free.nextPid() * SPARE_PERCENT / 100;
+        final long spare =
+            bulkLoadsOpen.get() > 0 ? Long.MAX_VALUE : free.nextPid() * SPARE_PERCENT / 100;
         final long run =
             free.allocateRun(
                 EXTENT_MIN_PAGES, Math.max(EXTENT_PAGES, EXTENT_MIN_PAGES), spare, length);
@@ -1044,6 +1044,9 @@ public final class PageStore implements AutoCloseable {
    * During a bulk load of its tree, a bulk writer holding more than this builds a tree of its own
    * in pages, which goes into the tree as it is if no other entry lies in its range: written once.
    */
+  // TEMPORARY: -Dpagestore.graft=false reads built trees back instead, to measure what grafts gain
+  private static final boolean GRAFT = !"false".equals(System.getProperty("pagestore.graft"));
+
   private static final long BULK_GRAFT_BYTES = Long.getLong("pagestore.bulkGraftKB", 512) << 10;
 
   // bulk writers' trees: put into the pages as they are, merged by a checkpoint after all, and
@@ -1066,6 +1069,10 @@ public final class PageStore implements AutoCloseable {
   // per tree, the bulk loads open on it
   private final java.util.concurrent.atomic.AtomicIntegerArray bulkLoads;
 
+  // the trees bulk loading, counted once per load of each
+  private final java.util.concurrent.atomic.AtomicInteger bulkLoadsOpen =
+      new java.util.concurrent.atomic.AtomicInteger();
+
   private boolean bulkLoading(final int tree) {
     return bulkLoads.get(tree) > 0;
   }
@@ -1086,6 +1093,7 @@ public final class PageStore implements AutoCloseable {
         if (!open[t]) {
           open[t] = true;
           bulkLoads.incrementAndGet(t);
+          bulkLoadsOpen.incrementAndGet();
         }
       }
     }
@@ -1097,6 +1105,7 @@ public final class PageStore implements AutoCloseable {
       }
       open[tree] = false;
       bulkLoads.decrementAndGet(tree);
+      bulkLoadsOpen.decrementAndGet();
     }
 
     /** Ends the load of every tree, then makes everything committed so far durable. */
@@ -1108,6 +1117,7 @@ public final class PageStore implements AutoCloseable {
           if (open[t]) {
             open[t] = false;
             bulkLoads.decrementAndGet(t);
+            bulkLoadsOpen.decrementAndGet();
             any = true;
           }
         }
@@ -1259,7 +1269,7 @@ public final class PageStore implements AutoCloseable {
           mergeBuilt(built);
           return;
         }
-        if (built != 0 && graft(built)) {
+        if (built != 0 && GRAFT && graft(built)) {
           return;
         }
         ops = readBack(built);
