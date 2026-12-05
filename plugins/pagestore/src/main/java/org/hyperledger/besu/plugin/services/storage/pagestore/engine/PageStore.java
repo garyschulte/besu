@@ -327,9 +327,10 @@ public final class PageStore implements AutoCloseable {
   }
 
   /**
-   * Sets up the key filters of the trees named by -Dpagestore.filterTrees (comma separated hex tree
-   * ids, default 07: code, which a sync probes for mostly absent keys), each sized for
-   * -Dpagestore.filterKeys keys (default 32M).
+   * Sets up the key filters of the trees named by -Dpagestore.filterTrees: comma separated hex tree
+   * ids, default 07 (code, which a sync probes for mostly absent keys), each optionally followed by
+   * the number of keys to size its filter for, as in 08:1200M (default -Dpagestore.filterKeys,
+   * 32M). A filter takes about 10 to 20 bits a key of heap.
    *
    * <p>A filter saved by a clean close at the current version is loaded as is. Otherwise an empty
    * filter is installed right away, so every later commit adds its keys to it, and a background
@@ -340,21 +341,24 @@ public final class PageStore implements AutoCloseable {
     final KeyFilter[] f = new KeyFilter[treeIds.size()];
     final String spec = System.getProperty("pagestore.filterTrees", "07");
     final long expected = Long.getLong("pagestore.filterKeys", 32L << 20);
-    for (final String hex : spec.split(",")) {
-      if (hex.isBlank()) {
+    for (final String item : spec.split(",")) {
+      if (item.isBlank()) {
         continue;
       }
-      final int t = indexOf(java.util.HexFormat.of().parseHex(hex.trim()));
+      final String[] parts = item.trim().split(":", 2);
+      final String hex = parts[0];
+      final long expectedKeys = parts.length > 1 ? parseCount(parts[1]) : expected;
+      final int t = indexOf(java.util.HexFormat.of().parseHex(hex));
       if (t < 0) {
         continue;
       }
       final KeyFilter saved = KeyFilter.load(filterFile(t), current.applied);
       if (saved != null) {
         f[t] = saved;
-        LOG.info("key filter for tree {}: loaded, {} MB", hex.trim(), saved.bytes() >> 20);
+        LOG.info("key filter for tree {}: loaded, {} MB", hex, saved.bytes() >> 20);
         continue;
       }
-      final KeyFilter kf = new KeyFilter(expected);
+      final KeyFilter kf = new KeyFilter(expectedKeys);
       f[t] = kf;
       if (current.roots[t] == 0) {
         kf.markReady();
@@ -377,22 +381,31 @@ public final class PageStore implements AutoCloseable {
                   kf.markReady();
                   LOG.info(
                       "key filter for tree {}: {} keys, {} MB, built in {} ms",
-                      hex.trim(),
+                      hex,
                       n,
                       kf.bytes() >> 20,
                       (System.nanoTime() - t0) / 1_000_000);
                 } catch (final RuntimeException e) {
                   if (!closed.get()) {
-                    LOG.warn("key filter for tree {} not built: {}", hex.trim(), e.toString());
+                    LOG.warn("key filter for tree {} not built: {}", hex, e.toString());
                   }
                 }
               },
-              "pagestore-keyfilter-" + hex.trim());
+              "pagestore-keyfilter-" + hex);
       builder.setDaemon(true);
       filterBuilders.add(builder);
       builder.start();
     }
     filters = f;
+  }
+
+  // a count such as 1200000, 1200K, 1200M or 2G
+  static long parseCount(final String s) {
+    final String t = s.trim().toUpperCase(java.util.Locale.ROOT);
+    final char last = t.charAt(t.length() - 1);
+    final long unit =
+        last == 'K' ? 1_000L : last == 'M' ? 1_000_000L : last == 'G' ? 1_000_000_000L : 1;
+    return Long.parseLong(unit == 1 ? t : t.substring(0, t.length() - 1)) * unit;
   }
 
   private Path filterFile(final int tree) {
@@ -1044,7 +1057,6 @@ public final class PageStore implements AutoCloseable {
    * During a bulk load of its tree, a bulk writer holding more than this builds a tree of its own
    * in pages, which goes into the tree as it is if no other entry lies in its range: written once.
    */
-
   private static final long BULK_GRAFT_BYTES = Long.getLong("pagestore.bulkGraftKB", 512) << 10;
 
   // bulk writers' trees: put into the pages as they are, merged by a checkpoint after all, and

@@ -798,4 +798,12 @@ class PageStoreModelTest {
     assertThat(store.fileBytes()).isLessThan(sizeAfterWarmup * 2);
     store.close();
   }
+
+  @Test
+  void filterSizesParse() {
+    assertThat(PageStore.parseCount("1200")).isEqualTo(1200);
+    assertThat(PageStore.parseCount("32k")).isEqualTo(32_000);
+    assertThat(PageStore.parseCount("1200M")).isEqualTo(1_200_000_000L);
+    assertThat(PageStore.parseCount(" 2G ")).isEqualTo(2_000_000_000L);
+  }
 }
