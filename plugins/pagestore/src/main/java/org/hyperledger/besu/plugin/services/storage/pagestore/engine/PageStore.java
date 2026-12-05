@@ -1044,8 +1044,6 @@ public final class PageStore implements AutoCloseable {
    * During a bulk load of its tree, a bulk writer holding more than this builds a tree of its own
    * in pages, which goes into the tree as it is if no other entry lies in its range: written once.
    */
-  // TEMPORARY: -Dpagestore.graft=false reads built trees back instead, to measure what grafts gain
-  private static final boolean GRAFT = !"false".equals(System.getProperty("pagestore.graft"));
 
   private static final long BULK_GRAFT_BYTES = Long.getLong("pagestore.bulkGraftKB", 512) << 10;
 
@@ -1269,7 +1267,7 @@ public final class PageStore implements AutoCloseable {
           mergeBuilt(built);
           return;
         }
-        if (built != 0 && GRAFT && graft(built)) {
+        if (built != 0 && graft(built)) {
           return;
         }
         ops = readBack(built);
