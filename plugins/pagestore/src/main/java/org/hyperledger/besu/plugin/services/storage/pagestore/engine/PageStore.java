@@ -664,6 +664,9 @@ public final class PageStore implements AutoCloseable {
   // a writer fills one run of contiguous pages at a time, so that its pages go out in large writes
   private static final int EXTENT_PAGES = Integer.getInteger("pagestore.extentPages", 256);
   private static final int EXTENT_MIN_PAGES = Integer.getInteger("pagestore.extentMinPages", 32);
+  // free pages, as a share of the file in percent, left scattered while runs come from the end of
+  // the file; past it, the free pages are used one by one
+  private static final int SPARE_PERCENT = Integer.getInteger("pagestore.sparePercent", 5);
 
   /** A run of allocated pages handed out in order. Its methods run under the free lock. */
   private final class Extent {
@@ -677,7 +680,14 @@ public final class PageStore implements AutoCloseable {
       }
       if (end - next < pages) {
         release();
-        next = free.allocateRun(EXTENT_MIN_PAGES, Math.max(EXTENT_PAGES, EXTENT_MIN_PAGES), length);
+        final long spare = free.nextPid() * SPARE_PERCENT / 100;
+        final long run =
+            free.allocateRun(
+                EXTENT_MIN_PAGES, Math.max(EXTENT_PAGES, EXTENT_MIN_PAGES), spare, length);
+        if (run < 0) {
+          return free.allocate(pages);
+        }
+        next = run;
         end = next + length[0];
       }
       final long pid = next;
@@ -860,9 +870,38 @@ public final class PageStore implements AutoCloseable {
     final int[] usedTrees = Arrays.copyOf(trees, used);
     final BTree.Ops[] usedOps = Arrays.copyOf(ops, used);
     final long seq = lastSeq + 1;
-    wal.append(seq, usedTrees, usedOps);
+    logged(seq, usedTrees, usedOps);
     buffer(seq, usedTrees, usedOps);
     maybeCheckpoint();
+  }
+
+  /**
+   * Appends a commit to the write-ahead log, without its operations on trees being bulk loaded:
+   * like a bulk writer's entries, those are durable at the next checkpoint, and a crash before it
+   * loses them while it keeps the rest of the commit.
+   */
+  private void logged(final long seq, final int[] trees, final BTree.Ops[] ops) {
+    int keep = 0;
+    for (final int t : trees) {
+      if (!bulkLoading(t)) {
+        keep++;
+      }
+    }
+    if (keep == trees.length) {
+      wal.append(seq, trees, ops);
+      return;
+    }
+    final int[] walTrees = new int[keep];
+    final BTree.Ops[] walOps = new BTree.Ops[keep];
+    int n = 0;
+    for (int i = 0; i < trees.length; i++) {
+      if (!bulkLoading(trees[i])) {
+        walTrees[n] = trees[i];
+        walOps[n++] = ops[i];
+      }
+    }
+    // an empty record still moves the sequence on for the replay
+    wal.append(seq, walTrees, walOps);
   }
 
   /**
@@ -1033,9 +1072,10 @@ public final class PageStore implements AutoCloseable {
 
   /**
    * A bulk load of some trees, such as a sync that starts them over and starts over again if it
-   * fails: until it ends for a tree, the bulk writers of that tree commit without making their
-   * entries durable, which the next checkpoint does, and a crash can lose them while it keeps
-   * commits that came after. Ending the load makes everything committed so far durable.
+   * fails: until it ends for a tree, the bulk writers and the commits of that tree do not make
+   * their entries durable, which the next checkpoint does (the commits log only their other trees),
+   * and a crash can lose them while it keeps commits that came after. Ending the load makes
+   * everything committed so far durable.
    */
   public final class BulkLoad implements AutoCloseable {
     private final boolean[] open;

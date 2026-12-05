@@ -664,6 +664,45 @@ class PageStoreModelTest {
   }
 
   @Test
+  void commitsToABulkLoadedTreeAreDurableAtCheckpoints() throws Exception {
+    PageStore store = open(4096);
+    final Batch first = new Batch(TREES.size());
+    first.put(0, key(1), new byte[] {1});
+    first.put(1, key(1), new byte[] {1});
+    store.commit(first);
+    store.checkpointSync();
+    final PageStore.BulkLoad load = store.startBulkLoad(0);
+    // logged for tree 1 only
+    final Batch second = new Batch(TREES.size());
+    second.put(0, key(2), new byte[] {2});
+    second.put(1, key(2), new byte[] {2});
+    store.commit(second);
+    assertThat(store.get(0, key(2))).isEqualTo(new byte[] {2});
+    simulateCrash(store);
+    store = open(4096);
+    // the crash lost the bulk-loaded tree's part of the commit, not the rest of it
+    assertThat(store.get(0, key(1))).isEqualTo(new byte[] {1});
+    assertThat(store.get(0, key(2))).isNull();
+    assertThat(store.get(1, key(2))).isEqualTo(new byte[] {2});
+    // once the load is over, a commit to it is durable again
+    final PageStore.BulkLoad again = store.startBulkLoad(0);
+    final Batch third = new Batch(TREES.size());
+    third.put(0, key(3), new byte[] {3});
+    store.commit(third);
+    again.close();
+    final Batch fourth = new Batch(TREES.size());
+    fourth.put(0, key(4), new byte[] {4});
+    store.commit(fourth);
+    simulateCrash(store);
+    store = open(4096);
+    assertThat(store.get(0, key(3))).isEqualTo(new byte[] {3});
+    assertThat(store.get(0, key(4))).isEqualTo(new byte[] {4});
+    store.close();
+    // the first load was on the store that crashed: nothing to end
+    assertThat(load).isNotNull();
+  }
+
+  @Test
   void bulkMergeOfManyChunksIntoNonEmptyTree() {
     final PageStore store = open(4096);
     final Random r = new Random(11);

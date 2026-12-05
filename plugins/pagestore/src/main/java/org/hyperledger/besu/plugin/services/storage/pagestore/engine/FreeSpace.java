@@ -128,10 +128,11 @@ final class FreeSpace {
 
   /**
    * Allocates a run of contiguous pages for a writer to fill in order, so that its pages go out in
-   * large writes: up to max pages from a free run of at least min, else max at the end of the file.
-   * Returns the first page; the length is in out[0].
+   * large writes: up to max pages from a free run of at least min, else max at the end of the file
+   * while fewer than maxSpare free pages are left unused that way. Returns the first page, the
+   * length in out[0], or -1 when the free pages are to be used one by one instead.
    */
-  long allocateRun(final int min, final int max, final int[] out) {
+  long allocateRun(final int min, final int max, final long maxSpare, final int[] out) {
     if (reusablePages >= min) {
       int i = reusable.nextSetBit(lowWater == Integer.MAX_VALUE ? 0 : lowWater);
       for (int tries = 0; i >= 0 && tries < 4096; tries++) {
@@ -147,6 +148,10 @@ final class FreeSpace {
         }
         i = reusable.nextSetBit(end);
       }
+    }
+    if (reusablePages > maxSpare) {
+      // too many free pages are scattered: the file must not grow past them
+      return -1;
     }
     out[0] = max;
     return allocateFresh(max);
