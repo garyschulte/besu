@@ -56,6 +56,7 @@ final class FreeSpace {
   private final BitSet reusable = new BitSet();
   private long reusablePages;
   private int lowWater = Integer.MAX_VALUE; // no set bit below
+  private int runCursor; // where the last search for a run of free pages stopped
   private final ArrayDeque<Pending> pending = new ArrayDeque<>();
   // frees of pages that no captured checkpoint image holds: they only wait for readers
   private final ArrayDeque<Pending> uncaptured = new ArrayDeque<>();
@@ -120,7 +121,13 @@ final class FreeSpace {
    */
   long allocateRun(final int min, final int max, final long maxSpare, final int[] out) {
     if (reusablePages >= min) {
-      int i = reusable.nextSetBit(lowWater == Integer.MAX_VALUE ? 0 : lowWater);
+      // each search goes on from where the last one stopped, so that a free space fragmented at
+      // the low end is not scanned over and over
+      final int low = lowWater == Integer.MAX_VALUE ? 0 : lowWater;
+      int i = reusable.nextSetBit(Math.max(low, runCursor));
+      if (i < 0 && runCursor > low) {
+        i = reusable.nextSetBit(low);
+      }
       for (int tries = 0; i >= 0 && tries < 4096; tries++) {
         final int end = reusable.nextClearBit(i);
         if (end - i >= min) {
@@ -128,11 +135,13 @@ final class FreeSpace {
           reusable.clear(i, i + n);
           reusablePages -= n;
           bornSinceCapture.set(i, i + n);
+          runCursor = i + n;
           out[0] = n;
           return i;
         }
         i = reusable.nextSetBit(end);
       }
+      runCursor = Math.max(i, 0);
     }
     if (reusablePages > maxSpare) {
       // too many free pages are scattered: the file must not grow past them
@@ -140,6 +149,18 @@ final class FreeSpace {
     }
     out[0] = max;
     return allocateFresh(max);
+  }
+
+  /** Takes the n pages from start when all of them are reusable. */
+  boolean allocateAt(final long start, final int n) {
+    final int s = (int) start;
+    if (n <= 0 || reusable.nextClearBit(s) < s + n) {
+      return false;
+    }
+    reusable.clear(s, s + n);
+    reusablePages -= n;
+    bornSinceCapture.set(s, s + n);
+    return true;
   }
 
   /** Gives back pages allocated and never written: reusable right away. */

@@ -220,6 +220,10 @@ public final class PageStore implements AutoCloseable {
   private long completed;
   private long lastFreelistPid;
   private int lastFreelistPages;
+  // where the last few free-page bitmaps were: freed ones come back as a run of the right size,
+  // which a search from the low end of a fragmented free space may not reach. Guarded by the free
+  // lock.
+  private final java.util.ArrayDeque<Long> oldFreelistPids = new java.util.ArrayDeque<>();
   private long metaWalSeq; // WAL sequence of the newest durable meta
   private long olderMetaWalSeq; // WAL sequence of the meta before it
   private final java.util.concurrent.ExecutorService checkpointer =
@@ -687,9 +691,11 @@ public final class PageStore implements AutoCloseable {
     private long next;
     private long end;
     private final int[] length = new int[1];
+    // no run was found: this writer takes free pages one by one, rather than search for every page
+    private boolean scattered;
 
     long allocate(final int pages) {
-      if (EXTENT_PAGES <= 1 || pages > EXTENT_MIN_PAGES) {
+      if (EXTENT_PAGES <= 1 || pages > EXTENT_MIN_PAGES || scattered) {
         return free.allocate(pages);
       }
       if (end - next < pages) {
@@ -700,6 +706,7 @@ public final class PageStore implements AutoCloseable {
             free.allocateRun(
                 EXTENT_MIN_PAGES, Math.max(EXTENT_PAGES, EXTENT_MIN_PAGES), spare, length);
         if (run < 0) {
+          scattered = true;
           return free.allocate(pages);
         }
         next = run;
@@ -715,6 +722,7 @@ public final class PageStore implements AutoCloseable {
       free.unallocate(next, (int) (end - next));
       next = 0;
       end = 0;
+      scattered = false;
     }
   }
 
@@ -1720,13 +1728,26 @@ public final class PageStore implements AutoCloseable {
       }
       if (lastFreelistPid != 0) {
         free.free(lastFreelistPid, lastFreelistPages, captured, 0);
+        oldFreelistPids.addLast(lastFreelistPid);
+        if (oldFreelistPids.size() > 4) {
+          oldFreelistPids.pollFirst();
+        }
       }
       // Sized for a bitmap over every page there is now. The pages come from the free space
       // before the snapshot below, so they are not among the free pages they describe; taking
       // them at the end of the file instead would grow it by the whole bitmap every checkpoint.
       final long bytes = (free.nextPid() + 63) / 64 * 8;
       final int fl = (int) ((bytes + config.pageSize() - 1) / config.pageSize());
-      final long flAt = free.allocate(fl);
+      long flAt = -1;
+      for (final long at : oldFreelistPids) {
+        if (free.allocateAt(at, fl)) {
+          flAt = at;
+          break;
+        }
+      }
+      if (flAt < 0) {
+        flAt = free.allocate(fl);
+      }
       words = free.snapshotAllFree();
       if (words.length == 0) {
         free.unallocate(flAt, fl);
