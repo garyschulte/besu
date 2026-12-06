@@ -31,14 +31,16 @@ final class FreeSpace {
   private static final class Pending {
     final long epoch;
     final long version;
+    final boolean reserved;
     long[] starts = new long[64];
     int[] lengths = new int[64];
     int size;
     long pages;
 
-    Pending(final long epoch, final long version) {
+    Pending(final long epoch, final long version, final boolean reserved) {
       this.epoch = epoch;
       this.version = version;
+      this.reserved = reserved;
     }
 
     void add(final long start, final int len) {
@@ -57,9 +59,15 @@ final class FreeSpace {
   private long reusablePages;
   private int lowWater = Integer.MAX_VALUE; // no set bit below
   private int runCursor; // where the last search for a run of free pages stopped
+  // free runs kept for the free-page bitmap, {start, length}: ordinary writers would break them up
+  private final ArrayDeque<long[]> reservedRuns = new ArrayDeque<>();
+  private static final int MAX_RESERVED_RUNS = 4;
   private final ArrayDeque<Pending> pending = new ArrayDeque<>();
   // frees of pages that no captured checkpoint image holds: they only wait for readers
   private final ArrayDeque<Pending> uncaptured = new ArrayDeque<>();
+  // frees of earlier free-page bitmaps: no reader reaches them, so they only wait for checkpoints,
+  // not behind the frees a long-lived reader holds back
+  private final ArrayDeque<Pending> reservedPending = new ArrayDeque<>();
   // pages allocated since the last checkpoint capture
   private BitSet bornSinceCapture = new BitSet();
   private long pendingPages;
@@ -151,16 +159,30 @@ final class FreeSpace {
     return allocateFresh(max);
   }
 
-  /** Takes the n pages from start when all of them are reusable. */
-  boolean allocateAt(final long start, final int n) {
-    final int s = (int) start;
-    if (n <= 0 || reusable.nextClearBit(s) < s + n) {
-      return false;
+  /**
+   * Allocates n contiguous pages from a run kept by {@link #freeReserved}, or returns -1. What the
+   * run has beyond n becomes reusable.
+   */
+  long allocateReserved(final int n) {
+    for (final java.util.Iterator<long[]> it = reservedRuns.iterator(); it.hasNext(); ) {
+      final long[] r = it.next();
+      if (r[1] >= n) {
+        it.remove();
+        final int st = (int) r[0];
+        if (r[1] > n) {
+          release(st + n, (int) (r[1] - n));
+        }
+        bornSinceCapture.set(st, st + n);
+        return st;
+      }
     }
-    reusable.clear(s, s + n);
-    reusablePages -= n;
-    bornSinceCapture.set(s, s + n);
-    return true;
+    return -1;
+  }
+
+  private void release(final int s, final int n) {
+    reusable.set(s, s + n);
+    reusablePages += n;
+    lowWater = Math.min(lowWater, s);
   }
 
   /** Gives back pages allocated and never written: reusable right away. */
@@ -194,13 +216,27 @@ final class FreeSpace {
 
   /** Returns pages to the free space, reusable under the rules above. */
   void free(final long start, final int n, final long epoch, final long version) {
+    free(start, n, epoch, version, false);
+  }
+
+  /**
+   * Like {@link #free}, but once the pages may be reused they are kept as one run for {@link
+   * #allocateReserved}, for the next free-page bitmap, rather than handed to any writer.
+   */
+  void freeReserved(final long start, final int n, final long epoch) {
+    free(start, n, epoch, 0, true);
+  }
+
+  private void free(
+      final long start, final int n, final long epoch, final long version, final boolean reserved) {
     final int s = (int) start;
     final boolean neverCaptured = bornSinceCapture.nextClearBit(s) >= s + n;
-    final ArrayDeque<Pending> queue = neverCaptured ? uncaptured : pending;
+    final ArrayDeque<Pending> queue =
+        reserved ? reservedPending : neverCaptured ? uncaptured : pending;
     final long e = neverCaptured ? Long.MIN_VALUE / 2 : epoch;
     Pending last = queue.peekLast();
-    if (last == null || last.epoch != e || last.version != version) {
-      last = new Pending(e, version);
+    if (last == null || last.epoch != e || last.version != version || last.reserved != reserved) {
+      last = new Pending(e, version, reserved);
       queue.addLast(last);
     }
     last.add(start, n);
@@ -226,6 +262,7 @@ final class FreeSpace {
    * @param minReaderVersion the oldest version a reader is pinned at, or Long.MAX_VALUE
    */
   void promote(final long completedCheckpoints, final long minReaderVersion) {
+    promote(reservedPending, completedCheckpoints, Long.MAX_VALUE);
     promote(uncaptured, completedCheckpoints, minReaderVersion);
     promote(pending, completedCheckpoints, minReaderVersion);
   }
@@ -240,13 +277,19 @@ final class FreeSpace {
         return;
       }
       queue.pollFirst();
+      pendingPages -= p.pages;
       for (int i = 0; i < p.size; i++) {
         final int s = (int) p.starts[i];
-        reusable.set(s, s + p.lengths[i]);
-        lowWater = Math.min(lowWater, s);
+        if (p.reserved) {
+          reservedRuns.addLast(new long[] {s, p.lengths[i]});
+          if (reservedRuns.size() > MAX_RESERVED_RUNS) {
+            final long[] old = reservedRuns.pollFirst();
+            release((int) old[0], (int) old[1]);
+          }
+        } else {
+          release(s, p.lengths[i]);
+        }
       }
-      pendingPages -= p.pages;
-      reusablePages += p.pages;
     }
   }
 
@@ -256,7 +299,11 @@ final class FreeSpace {
    */
   long[] snapshotAllFree() {
     final BitSet all = (BitSet) reusable.clone();
-    for (final ArrayDeque<Pending> queue : java.util.List.of(pending, uncaptured)) {
+    for (final long[] r : reservedRuns) {
+      all.set((int) r[0], (int) (r[0] + r[1]));
+    }
+    for (final ArrayDeque<Pending> queue :
+        java.util.List.of(pending, uncaptured, reservedPending)) {
       for (final Pending p : queue) {
         for (int i = 0; i < p.size; i++) {
           final int s = (int) p.starts[i];
