@@ -1721,11 +1721,21 @@ public final class PageStore implements AutoCloseable {
       if (lastFreelistPid != 0) {
         free.free(lastFreelistPid, lastFreelistPages, captured, 0);
       }
+      // Sized for a bitmap over every page there is now. The pages come from the free space
+      // before the snapshot below, so they are not among the free pages they describe; taking
+      // them at the end of the file instead would grow it by the whole bitmap every checkpoint.
+      final long bytes = (free.nextPid() + 63) / 64 * 8;
+      final int fl = (int) ((bytes + config.pageSize() - 1) / config.pageSize());
+      final long flAt = free.allocate(fl);
       words = free.snapshotAllFree();
-      final long bytes = (long) words.length * 8;
-      flPages = (int) ((bytes + config.pageSize() - 1) / config.pageSize());
-      // fresh pages: not among the free pages they describe
-      flPid = flPages == 0 ? 0 : free.allocateFresh(flPages);
+      if (words.length == 0) {
+        free.unallocate(flAt, fl);
+        flPages = 0;
+        flPid = 0;
+      } else {
+        flPages = fl;
+        flPid = flAt;
+      }
       nextPid = free.nextPid();
       captured++;
       free.captured();
