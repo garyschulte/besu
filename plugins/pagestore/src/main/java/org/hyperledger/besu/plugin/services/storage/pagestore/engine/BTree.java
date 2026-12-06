@@ -79,7 +79,10 @@ public final class BTree {
     // values up to about half a page live in the leaves, packed with their neighbours; only larger
     // ones get pages of their own (rounded up to whole pages). A leaf still holds at least two
     // entries with the longest keys.
-    this.maxInline = Integer.getInteger("pagestore.maxInline", (pageSize - Pages.HDR) / 2 - 64);
+    this.maxInline =
+        Math.min(
+            Pages.MAX_INLINE,
+            Integer.getInteger("pagestore.maxInline", (pageSize - Pages.HDR) / 2 - 64));
     final int ps = pageSize;
     this.leafBuf =
         ThreadLocal.withInitial(() -> java.lang.foreign.Arena.ofAuto().allocate(ps, 4096));
@@ -223,33 +226,35 @@ public final class BTree {
   }
 
   byte[] readKey(final MemorySegment s, final long p, final int i) {
-    final long slot = Pages.leafSlot(p, i);
-    final int off = s.get(SHORT, slot) & 0xFFFF;
-    final int len = s.get(SHORT, slot + 2) & 0xFFFF;
+    final long k = Pages.leafKeyAt(s, p, i);
+    final int len = Pages.leafKeyLen(s, p, i);
     final int pl = Pages.prefixLen(s, p);
     final byte[] out = new byte[pl + len];
     if (pl > 0) {
       MemorySegment.copy(s, BYTE, p + Pages.prefixOff(s, p), out, 0, pl);
     }
-    MemorySegment.copy(s, BYTE, p + off, out, pl, len);
+    MemorySegment.copy(s, BYTE, k, out, pl, len);
     return out;
   }
 
+  /** Absolute offset of the value info of leaf entry i. */
+  static long infoAt(final MemorySegment s, final long p, final int i) {
+    return Pages.leafKeyAt(s, p, i) + Pages.leafKeyLen(s, p, i);
+  }
+
   byte[] readValue(final MemorySegment s, final long p, final int i) {
-    final long slot = Pages.leafSlot(p, i);
-    final int off = s.get(SHORT, slot) & 0xFFFF;
-    final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
-    final long c = p + off + klen;
-    final int info = s.get(INT, c);
+    final long vi = infoAt(s, p, i);
+    final int info = Pages.readInfo(s, vi);
+    final long c = vi + Pages.infoSize(info);
     if ((info & OVERFLOW_BIT) != 0) {
-      final byte[] out = readOverflow(s.get(LONG, c + 4), info & LEN_MASK, pagesOf(info));
+      final byte[] out = readOverflow(s.get(LONG, c), info & LEN_MASK, pagesOf(info));
       final int tail = tailOf(info);
       if (tail > 0) {
-        MemorySegment.copy(s, BYTE, c + 12, out, out.length - tail, tail);
+        MemorySegment.copy(s, BYTE, c + 8, out, out.length - tail, tail);
       }
       return out;
     }
-    return Pages.copyBytes(s, c + 4, info);
+    return Pages.copyBytes(s, c, info);
   }
 
   /** A value of len bytes whose first bytes are in pages overflow pages from firstPid. */
@@ -370,11 +375,10 @@ public final class BTree {
       }
     } else {
       for (int i = 0; i < cnt; i++) {
-        final long slot = Pages.leafSlot(p, i);
-        final long c = p + (s.get(SHORT, slot) & 0xFFFF) + (s.get(SHORT, slot + 2) & 0xFFFF);
-        final int info = s.get(INT, c);
+        final long vi = infoAt(s, p, i);
+        final int info = Pages.readInfo(s, vi);
         if ((info & OVERFLOW_BIT) != 0) {
-          alloc.free(s.get(LONG, c + 4), pagesOf(info));
+          alloc.free(s.get(LONG, vi + 5), pagesOf(info));
         }
       }
     }
@@ -446,18 +450,14 @@ public final class BTree {
     st.entries += cnt;
     long used = HDR + Pages.prefixLen(s, p);
     for (int i = 0; i < cnt; i++) {
-      final long slot = Pages.leafSlot(p, i);
-      final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
-      final long c = p + (s.get(SHORT, slot) & 0xFFFF) + klen;
-      final int info = s.get(INT, c);
+      final int klen = Pages.leafKeyLen(s, p, i);
+      final int info = Pages.readInfo(s, infoAt(s, p, i));
       if ((info & OVERFLOW_BIT) != 0) {
         final int len = info & LEN_MASK;
         st.overflowPages += pagesOf(info);
         st.overflowValueBytes += len - tailOf(info);
-        used += LEAF_SLOT + klen + 12 + tailOf(info);
-      } else {
-        used += LEAF_SLOT + klen + 4 + info;
       }
+      used += LEAF_SLOT + cellBytes(klen, info);
     }
     st.leafUsedBytes += used;
   }
@@ -490,12 +490,19 @@ public final class BTree {
     return (info & OVERFLOW_BIT) != 0 ? 8 + tailOf(info) : info;
   }
 
-  /** Bytes a new value of len bytes takes in its cell after the value info. */
-  int newCellValueBytes(final int len) {
-    if (len <= maxInline) {
-      return len;
-    }
-    return 8 + (tailInCell(len) ? len & (pageSize - 1) : 0);
+  /** Bytes of a cell with a key suffix of klen bytes and a value with that value info. */
+  int cellBytes(final int klen, final int info) {
+    return Pages.lenSize(klen) + klen + Pages.infoSize(info) + cellValueBytes(info);
+  }
+
+  /** Value info of a new value of len bytes (overflow ones get theirs from writeOverflow). */
+  int newInfo(final int len) {
+    return len <= maxInline ? len : len | OVERFLOW_BIT | (tailInCell(len) ? TAIL_BIT : 0);
+  }
+
+  /** Bytes of a new cell with a key suffix of klen bytes and a value of vlen bytes. */
+  int newCellBytes(final int klen, final int vlen) {
+    return cellBytes(klen, newInfo(vlen));
   }
 
   /**
@@ -659,36 +666,33 @@ public final class BTree {
     }
 
     int entrySize(final int klen, final int valueLen) {
-      return LEAF_SLOT + klen + 4 + newCellValueBytes(valueLen);
+      return LEAF_SLOT + newCellBytes(klen, valueLen);
     }
 
     void addExisting(final MemorySegment s, final long p, final int i) {
       if (size == keys.length) {
         grow();
       }
-      final long slot = Pages.leafSlot(p, i);
-      final int off = s.get(SHORT, slot) & 0xFFFF;
-      final int slen = s.get(SHORT, slot + 2) & 0xFFFF;
       keys[size] = readKey(s, p, i);
       final int klen = keys[size].length;
-      final long c = p + off + slen;
-      final int info = s.get(INT, c);
+      final long vi = infoAt(s, p, i);
+      final int info = Pages.readInfo(s, vi);
+      final long c = vi + Pages.infoSize(info);
+      vinfo[size] = info;
       if ((info & OVERFLOW_BIT) != 0) {
         kind[size] = OVERFLOW;
-        voff[size] = s.get(LONG, c + 4);
+        voff[size] = s.get(LONG, c);
         vlen[size] = info & LEN_MASK;
-        vinfo[size] = info;
         tseg[size] = s;
-        toff[size] = c + 12;
+        toff[size] = c + 8;
         tarr[size] = null;
-        bytes += LEAF_SLOT + klen + 4 + cellValueBytes(info);
       } else {
         kind[size] = INLINE_PAGE;
         vseg[size] = s;
-        voff[size] = c + 4;
+        voff[size] = c;
         vlen[size] = info;
-        bytes += LEAF_SLOT + klen + 4 + info;
       }
+      bytes += LEAF_SLOT + cellBytes(klen, info);
       size++;
     }
 
@@ -708,45 +712,37 @@ public final class BTree {
         tseg[size] = null;
         tarr[size] = value;
         toff[size] = value.length - tailOf(info);
-        bytes += LEAF_SLOT + key.length + 4 + cellValueBytes(info);
       } else {
         kind[size] = NEW;
         vnew[size] = value;
-        bytes += LEAF_SLOT + key.length + 4 + value.length;
+        vinfo[size] = value.length;
       }
+      bytes += LEAF_SLOT + cellBytes(key.length, vinfo[size]);
       size++;
     }
 
+    /** Slot and cell bytes of entry i with its full key (an upper bound with a prefix). */
     int sizeOf(final int i) {
-      return LEAF_SLOT
-          + keys[i].length
-          + 4
-          + (kind[i] == OVERFLOW ? cellValueBytes(vinfo[i]) : vlen[i]);
+      return LEAF_SLOT + cellBytes(keys[i].length, vinfo[i]);
     }
 
-    /** Writes the cell value part of entry i at vi (just past where the value info goes). */
+    /** Writes the value info and value of entry i at vi, just past its key. */
     void writeValue(final int i, final MemorySegment d, final long vi) {
+      final long c = vi + Pages.writeInfo(d, vi, vinfo[i]);
       switch (kind[i]) {
         case OVERFLOW -> {
-          d.set(INT, vi, vinfo[i]);
-          d.set(LONG, vi + 4, voff[i]);
+          d.set(LONG, c, voff[i]);
           final int tail = tailOf(vinfo[i]);
           if (tail > 0) {
             if (tarr[i] != null) {
-              MemorySegment.copy(tarr[i], (int) toff[i], d, BYTE, vi + 12, tail);
+              MemorySegment.copy(tarr[i], (int) toff[i], d, BYTE, c + 8, tail);
             } else {
-              MemorySegment.copy(tseg[i], toff[i], d, vi + 12, tail);
+              MemorySegment.copy(tseg[i], toff[i], d, c + 8, tail);
             }
           }
         }
-        case INLINE_PAGE -> {
-          d.set(INT, vi, vlen[i]);
-          MemorySegment.copy(vseg[i], voff[i], d, vi + 4, vlen[i]);
-        }
-        default -> {
-          d.set(INT, vi, vlen[i]);
-          MemorySegment.copy(vnew[i], 0, d, BYTE, vi + 4, vlen[i]);
-        }
+        case INLINE_PAGE -> MemorySegment.copy(vseg[i], voff[i], d, c, vlen[i]);
+        default -> MemorySegment.copy(vnew[i], 0, d, BYTE, c, vlen[i]);
       }
     }
   }
@@ -823,16 +819,13 @@ public final class BTree {
         }
         final byte[] v = vals[j];
         if (pos >= 0) {
-          final long slot = Pages.leafSlot(p, pos);
-          final int off = s.get(SHORT, slot) & 0xFFFF;
-          final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
-          final long cell = p + off + klen;
-          final int info = s.get(INT, cell);
+          final long vi = infoAt(s, p, pos);
+          final int info = Pages.readInfo(s, vi);
+          final long vc = vi + Pages.infoSize(info);
           if (v != null
               && (info & OVERFLOW_BIT) == 0
               && info == v.length
-              && MemorySegment.mismatch(
-                      s, cell + 4, cell + 4 + info, MemorySegment.ofArray(v), 0, v.length)
+              && MemorySegment.mismatch(s, vc, vc + info, MemorySegment.ofArray(v), 0, v.length)
                   == -1) {
             // same value: the cell stays, as part of the next run
             i = pos;
@@ -841,7 +834,7 @@ public final class BTree {
           changed = true;
           if (v != null) {
             plan(-1 - j, 0);
-            bytes += LEAF_SLOT + k.length - pl + 4 + newCellValueBytes(v.length);
+            bytes += LEAF_SLOT + newCellBytes(k.length - pl, v.length);
           }
           i = pos + 1;
         } else {
@@ -853,7 +846,7 @@ public final class BTree {
               return applyLeafGeneral(pid, s, p, ops, lo, hi);
             }
             plan(-1 - j, 0);
-            bytes += LEAF_SLOT + k.length - pl + 4 + newCellValueBytes(v.length);
+            bytes += LEAF_SLOT + newCellBytes(k.length - pl, v.length);
           }
         }
       }
@@ -872,11 +865,9 @@ public final class BTree {
       for (int j = lo; j < hi; j++) {
         final int pos = Pages.leafSearchFrom(s, p, keys[j], i, cnt);
         if (pos >= 0) {
-          final long slot = Pages.leafSlot(p, pos);
-          final long cell = p + (s.get(SHORT, slot) & 0xFFFF) + (s.get(SHORT, slot + 2) & 0xFFFF);
-          final int info = s.get(INT, cell);
+          final long vi = infoAt(s, p, pos);
           // overflow values are never kept as "same": a found one is replaced or deleted
-          freeOverflow(s, cell, info);
+          freeOverflow(s, vi, Pages.readInfo(s, vi));
           i = pos + 1;
         } else {
           i = -pos - 1;
@@ -935,11 +926,8 @@ public final class BTree {
 
     /** End offset (exclusive) of the cell of entry i. */
     private int cellEnd(final MemorySegment s, final long p, final int i) {
-      final long slot = Pages.leafSlot(p, i);
-      final int off = s.get(SHORT, slot) & 0xFFFF;
-      final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
-      final int info = s.get(INT, p + off + klen);
-      return off + klen + 4 + cellValueBytes(info);
+      final int info = Pages.readInfo(s, infoAt(s, p, i));
+      return Pages.leafCellOff(s, p, i) + cellBytes(Pages.leafKeyLen(s, p, i), info);
     }
 
     /** Writes a new cell below the given offset and its slot n; returns the new cell offset. */
@@ -953,27 +941,27 @@ public final class BTree {
         final byte[] v) {
       final boolean ovf = v.length > maxInline;
       final int slen = k.length - pl;
-      final int cell = below - (slen + 4 + newCellValueBytes(v.length));
+      final int cell = below - newCellBytes(slen, v.length);
       final long c = q + cell;
-      MemorySegment.copy(k, pl, d, BYTE, c, slen);
-      final long vi = c + slen;
+      final long kat = c + Pages.writeLen(d, c, slen);
+      MemorySegment.copy(k, pl, d, BYTE, kat, slen);
+      final long vi = kat + slen;
       if (ovf) {
         final long[] opid = new long[1];
         final int info = writeOverflow(v, alloc, opid);
-        d.set(INT, vi, info);
-        d.set(LONG, vi + 4, opid[0]);
+        final long vc = vi + Pages.writeInfo(d, vi, info);
+        d.set(LONG, vc, opid[0]);
         final int tail = tailOf(info);
         if (tail > 0) {
-          MemorySegment.copy(v, v.length - tail, d, BYTE, vi + 12, tail);
+          MemorySegment.copy(v, v.length - tail, d, BYTE, vc + 8, tail);
         }
       } else {
-        d.set(INT, vi, v.length);
-        MemorySegment.copy(v, 0, d, BYTE, vi + 4, v.length);
+        final long vc = vi + Pages.writeInfo(d, vi, v.length);
+        MemorySegment.copy(v, 0, d, BYTE, vc, v.length);
       }
       final long slot = Pages.leafSlot(q, n);
       d.set(SHORT, slot, (short) cell);
-      d.set(SHORT, slot + 2, (short) slen);
-      d.set(INT, slot + 4, Pages.head(k, pl));
+      d.set(SHORT, slot + 2, (short) Pages.leafHead(k, pl));
       return cell;
     }
 
@@ -1005,9 +993,6 @@ public final class BTree {
           j++;
           continue;
         }
-        final long slot = Pages.leafSlot(p, i);
-        final int off = s.get(SHORT, slot) & 0xFFFF;
-        final int klen = s.get(SHORT, slot + 2) & 0xFFFF;
         final int c = Pages.compareLeafKey(keys[j], s, p, i);
         if (c < 0) {
           if (vals[j] != null) {
@@ -1018,16 +1003,16 @@ public final class BTree {
         } else if (c > 0) {
           b.addExisting(s, p, i++);
         } else {
-          final long cell = p + off + klen;
-          final int info = s.get(INT, cell);
+          final long cell = infoAt(s, p, i);
+          final int info = Pages.readInfo(s, cell);
+          final long vc = cell + Pages.infoSize(info);
           final byte[] v = vals[j];
           if (v == null) {
             freeOverflow(s, cell, info);
             changed = true;
           } else if ((info & OVERFLOW_BIT) == 0
               && info == v.length
-              && MemorySegment.mismatch(
-                      s, cell + 4, cell + 4 + info, MemorySegment.ofArray(v), 0, v.length)
+              && MemorySegment.mismatch(s, vc, vc + info, MemorySegment.ofArray(v), 0, v.length)
                   == -1) {
             // same value: keep the cell
             b.addExisting(s, p, i);
@@ -1052,9 +1037,10 @@ public final class BTree {
       return packLeaf(b);
     }
 
-    private void freeOverflow(final MemorySegment s, final long cell, final int info) {
+    /** Frees the overflow run of a value, given the offset of its value info. */
+    private void freeOverflow(final MemorySegment s, final long vi, final int info) {
       if ((info & OVERFLOW_BIT) != 0) {
-        alloc.free(s.get(LONG, cell + 4), pagesOf(info));
+        alloc.free(s.get(LONG, vi + 5), pagesOf(info));
       }
     }
 
@@ -1139,15 +1125,14 @@ public final class BTree {
       for (int i = from; i < to; i++) {
         final byte[] k = b.keys[i];
         final int slen = k.length - pl;
-        final int vsize = b.kind[i] == LeafBuf.OVERFLOW ? cellValueBytes(b.vinfo[i]) : b.vlen[i];
-        cell -= slen + 4 + vsize;
+        cell -= cellBytes(slen, b.vinfo[i]);
         final long c = p + cell;
-        MemorySegment.copy(k, pl, s, BYTE, c, slen);
-        b.writeValue(i, s, c + slen);
+        final long kat = c + Pages.writeLen(s, c, slen);
+        MemorySegment.copy(k, pl, s, BYTE, kat, slen);
+        b.writeValue(i, s, kat + slen);
         final long slot = Pages.leafSlot(p, i - from);
         s.set(SHORT, slot, (short) cell);
-        s.set(SHORT, slot + 2, (short) slen);
-        s.set(INT, slot + 4, Pages.head(k, pl));
+        s.set(SHORT, slot + 2, (short) Pages.leafHead(k, pl));
       }
       return pid;
     }

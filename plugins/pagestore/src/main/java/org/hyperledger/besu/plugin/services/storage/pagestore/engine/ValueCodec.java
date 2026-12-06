@@ -17,15 +17,20 @@ package org.hyperledger.besu.plugin.services.storage.pagestore.engine;
 import java.util.Arrays;
 
 /**
- * Values of an encoded tree carry a one byte header: RAW followed by the value, or LZ4 followed by
- * the original length (4 bytes, little endian) and the compressed block. Values are compressed when
- * that saves at least an eighth, so incompressible data costs one byte.
+ * Values of an encoded tree carry a one byte header: RAW followed by the value, LZ4 followed by the
+ * original length (4 bytes, little endian) and the compressed block, or ZEROS | n followed by the
+ * value without its first n bytes, which are zeros (n from 1 to 127). Values are compressed when
+ * that saves at least an eighth; otherwise their leading zeros are dropped, so a storage slot
+ * value, 32 bytes padded with zeros, keeps only its significant bytes. Data with neither costs one
+ * byte.
  */
 final class ValueCodec {
   private ValueCodec() {}
 
   static final byte RAW = 0;
   static final byte LZ4 = 1;
+  static final int ZEROS = 0x80; // | the number of leading zero bytes dropped
+  static final int MAX_ZEROS = 0x7F;
   static final int MIN_COMPRESS = 64;
 
   private static final ThreadLocal<byte[][]> SCRATCH = ThreadLocal.withInitial(() -> new byte[1][]);
@@ -50,9 +55,13 @@ final class ValueCodec {
         return Arrays.copyOf(buf, 5 + c);
       }
     }
-    final byte[] out = new byte[n + 1];
-    out[0] = RAW;
-    System.arraycopy(value, 0, out, 1, n);
+    int z = 0;
+    while (z < n && z < MAX_ZEROS && value[z] == 0) {
+      z++;
+    }
+    final byte[] out = new byte[n - z + 1];
+    out[0] = z == 0 ? RAW : (byte) (ZEROS | z);
+    System.arraycopy(value, z, out, 1, n - z);
     return out;
   }
 
@@ -62,6 +71,12 @@ final class ValueCodec {
     }
     if (stored[0] == RAW) {
       return Arrays.copyOfRange(stored, 1, stored.length);
+    }
+    if ((stored[0] & ZEROS) != 0) {
+      final int z = stored[0] & MAX_ZEROS;
+      final byte[] out = new byte[z + stored.length - 1];
+      System.arraycopy(stored, 1, out, z, stored.length - 1);
+      return out;
     }
     if (stored[0] != LZ4) {
       throw new IllegalStateException("unknown value encoding " + stored[0]);

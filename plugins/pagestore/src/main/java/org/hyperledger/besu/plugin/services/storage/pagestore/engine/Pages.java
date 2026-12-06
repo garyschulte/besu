@@ -30,13 +30,14 @@ import java.nio.ByteOrder;
  *   4  u16  leaf: length of the key prefix all keys of the page share
  *   6  u16  leaf: offset of that prefix (stored above the cells)
  *   8  u64  leftmost child (branch only)
- * leaf keys are stored without the shared prefix: slot key length and head refer to the suffix
- * leaf slots, 8 bytes each, sorted by key:
+ * leaf keys are stored without the shared prefix: cell key length and slot head refer to the suffix
+ * leaf slots, 4 bytes each, sorted by key:
  *   0  u16  cell offset
- *   2  u16  key length
- *   4  u32  key head: the first 4 key bytes, big endian, zero padded (compared unsigned)
- * leaf cell: key bytes, u32 value info, then the value, or the u64 first page of its overflow run
- *   value info: length, with bit 31 set when the value is in overflow pages
+ *   2  u16  key head: the first 2 suffix bytes, big endian, zero padded (compared unsigned)
+ * leaf cell: key length (1 or 2 bytes), key bytes, value info (1, 2 or 5 bytes), then the value,
+ *   or the u64 first page of its overflow run (and the tail of the value, with TAIL_BIT)
+ *   lengths below 0x80 take one byte, below 0x4000 two: 0x80 | high bits, then the low byte
+ *   value info: an inline value's length as above, or 0xC0 (0xE0 with TAIL_BIT) and a u32 length
  * branch slots, 16 bytes each: u16 cell offset, u16 key length, u32 head, u64 child
  * branch cell: separator key bytes. Child i holds the keys k with sep[i] <= k < sep[i+1],
  *   the leftmost child the keys below sep[0].
@@ -48,7 +49,7 @@ public final class Pages {
   public static final byte LEAF = 1;
   public static final byte BRANCH = 2;
   public static final int HDR = 16;
-  public static final int LEAF_SLOT = 8;
+  public static final int LEAF_SLOT = 4;
   public static final int BRANCH_SLOT = 16;
   public static final int OVERFLOW_BIT = 0x8000_0000;
 
@@ -59,6 +60,9 @@ public final class Pages {
 
   public static final int LEN_MASK = 0x3FFF_FFFF;
   public static final int MAX_KEY = 1024;
+
+  /** Longest value a leaf cell can hold inline: its length must fit the two-byte form. */
+  public static final int MAX_INLINE = 0x3FFF;
 
   static final ValueLayout.OfByte BYTE = ValueLayout.JAVA_BYTE;
   static final ValueLayout.OfShort SHORT = ValueLayout.JAVA_SHORT_UNALIGNED;
@@ -177,8 +181,7 @@ public final class Pages {
         return c;
       }
     }
-    final long slot = leafSlot(p, i);
-    return compare(k, pl, s, p + (s.get(SHORT, slot) & 0xFFFF), s.get(SHORT, slot + 2) & 0xFFFF);
+    return compare(k, pl, s, leafKeyAt(s, p, i), leafKeyLen(s, p, i));
   }
 
   /** Unsigned lexicographic comparison of two arrays. */
@@ -196,8 +199,62 @@ public final class Pages {
     return s.get(SHORT, leafSlot(p, i)) & 0xFFFF;
   }
 
+  /** Head of a leaf key suffix: its first 2 bytes, as stored in the slot. */
+  static int leafHead(final byte[] key, final int from) {
+    final int n = key.length;
+    return (from < n ? (key[from] & 0xFF) << 8 : 0) | (from + 1 < n ? key[from + 1] & 0xFF : 0);
+  }
+
+  /** A length (key suffix or inline value) at a: 1 byte below 0x80, else 2. */
+  static int readLen(final MemorySegment s, final long a) {
+    final int b = s.get(BYTE, a) & 0xFF;
+    return b < 0x80 ? b : (b & 0x3F) << 8 | (s.get(BYTE, a + 1) & 0xFF);
+  }
+
+  static int lenSize(final int len) {
+    return len < 0x80 ? 1 : 2;
+  }
+
+  static int writeLen(final MemorySegment d, final long a, final int len) {
+    if (len < 0x80) {
+      d.set(BYTE, a, (byte) len);
+      return 1;
+    }
+    d.set(BYTE, a, (byte) (0x80 | len >>> 8));
+    d.set(BYTE, a + 1, (byte) len);
+    return 2;
+  }
+
+  /** The value info at a, as an int: the length, with OVERFLOW_BIT and TAIL_BIT. */
+  static int readInfo(final MemorySegment s, final long a) {
+    final int b = s.get(BYTE, a) & 0xFF;
+    if (b < 0xC0) {
+      return b < 0x80 ? b : (b & 0x3F) << 8 | (s.get(BYTE, a + 1) & 0xFF);
+    }
+    return (s.get(INT, a + 1) & LEN_MASK) | OVERFLOW_BIT | ((b & 0x20) != 0 ? TAIL_BIT : 0);
+  }
+
+  static int infoSize(final int info) {
+    return (info & OVERFLOW_BIT) != 0 ? 5 : lenSize(info);
+  }
+
+  static int writeInfo(final MemorySegment d, final long a, final int info) {
+    if ((info & OVERFLOW_BIT) == 0) {
+      return writeLen(d, a, info);
+    }
+    d.set(BYTE, a, (byte) ((info & TAIL_BIT) != 0 ? 0xE0 : 0xC0));
+    d.set(INT, a + 1, info & LEN_MASK);
+    return 5;
+  }
+
+  /** Absolute offset of the key suffix of leaf entry i; its length is at the cell start. */
+  static long leafKeyAt(final MemorySegment s, final long p, final int i) {
+    final long c = p + leafCellOff(s, p, i);
+    return c + ((s.get(BYTE, c) & 0x80) == 0 ? 1 : 2);
+  }
+
   static int leafKeyLen(final MemorySegment s, final long p, final int i) {
-    return s.get(SHORT, leafSlot(p, i) + 2) & 0xFFFF;
+    return readLen(s, p + leafCellOff(s, p, i));
   }
 
   /** Binary search in a leaf. Returns the index of the key, or -(insertion point) - 1. */
@@ -218,17 +275,18 @@ public final class Pages {
         return -(to + 1);
       }
     }
-    final int keyHead = head(key, pl);
+    final int keyHead = leafHead(key, pl);
     int lo = from;
     int hi = to - 1;
     while (lo <= hi) {
       final int mid = (lo + hi) >>> 1;
       final long slot = leafSlot(p, mid);
-      int c = Integer.compareUnsigned(keyHead, s.get(INT, slot + 4));
+      int c = keyHead - (s.get(SHORT, slot + 2) & 0xFFFF);
       if (c == 0) {
-        final int off = s.get(SHORT, slot) & 0xFFFF;
-        final int len = s.get(SHORT, slot + 2) & 0xFFFF;
-        c = compare(key, pl, s, p + off, len);
+        final long cell = p + (s.get(SHORT, slot) & 0xFFFF);
+        final int b = s.get(BYTE, cell) & 0xFF;
+        final int len = b < 0x80 ? b : (b & 0x3F) << 8 | (s.get(BYTE, cell + 1) & 0xFF);
+        c = compare(key, pl, s, cell + (b < 0x80 ? 1 : 2), len);
       }
       if (c > 0) {
         lo = mid + 1;

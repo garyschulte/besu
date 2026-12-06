@@ -54,21 +54,25 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
 
   public PageStoreKeyValueStorage(
       final Path dir, final PageStore.Config config, final List<SegmentIdentifier> segments) {
-    // append-only data (blocks, receipts, trie logs) is compressed; state stays as it is, so that
-    // the reads on the block processing path never decompress
+    // append-only data (blocks, receipts, trie logs) is compressed; state is not, so that the reads
+    // on the block processing path never decompress. Storage slot values only drop their leading
+    // zeros, which a read puts back with a copy (-Dpagestore.packStorage=false keeps them)
     final boolean compressStatic =
         Boolean.parseBoolean(System.getProperty("pagestore.compressStatic", "true"));
+    final boolean packStorage =
+        Boolean.parseBoolean(System.getProperty("pagestore.packStorage", "true"));
     this.store =
         PageStore.open(
             dir,
             config,
             segments.stream().map(SegmentIdentifier::getId).toList(),
-            compressStatic
-                ? segments.stream()
-                    .filter(s -> s.containsStaticData() || isCode(s))
-                    .map(SegmentIdentifier::getId)
-                    .toList()
-                : List.of());
+            segments.stream()
+                .filter(
+                    s ->
+                        (compressStatic && (s.containsStaticData() || isCode(s)))
+                            || (packStorage && isStorage(s)))
+                .map(SegmentIdentifier::getId)
+                .toList());
     for (final SegmentIdentifier s : segments) {
       treeBySegment.put(s, store.indexOf(s.getId()));
     }
@@ -81,6 +85,11 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
    */
   private static boolean isCode(final SegmentIdentifier s) {
     return "CODE_STORAGE".equals(s.getName());
+  }
+
+  /** Flat storage slots: values are 32 bytes, padded with zeros (most are small numbers). */
+  private static boolean isStorage(final SegmentIdentifier s) {
+    return "ACCOUNT_STORAGE_STORAGE".equals(s.getName());
   }
 
   public PageStore store() {

@@ -51,7 +51,9 @@ public final class PageStore implements AutoCloseable {
   private static final long STAGE_FLUSH_PAGES = Long.getLong("pagestore.stageFlushPages", 8192);
 
   private static final long MAGIC = 0x5453_4750_5553_4542L; // "BESUPGST"
-  private static final int FORMAT = 2; // 2: a flags byte per tree
+  // 2: a flags byte per tree; 3: 4-byte leaf slots, key and value lengths in the cells
+  private static final int FORMAT = 3;
+  private static final int MIN_FORMAT = 3;
   private static final String DATA_FILE = "data.pages";
 
   /** Store settings. */
@@ -1883,6 +1885,14 @@ public final class PageStore implements AutoCloseable {
       // an older engine must not open, and then checkpoint over, a newer layout
       throw new IllegalStateException(
           "page store format " + format + " is newer than this engine supports (" + FORMAT + ")");
+    }
+    if (format < MIN_FORMAT) {
+      throw new IllegalStateException(
+          "page store format "
+              + format
+              + " predates this engine's leaf layout ("
+              + FORMAT
+              + "): resync into an empty directory");
     }
     final int trees = s.get(INT, p + 64);
     final List<byte[]> ids = new ArrayList<>(trees);

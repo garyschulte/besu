@@ -64,8 +64,14 @@ class PageStoreModelTest {
   }
 
   private static byte[] randomKey(final Random r) {
-    // mix of short shared-prefix keys and hash-like keys
-    final int kind = r.nextInt(4);
+    // mix of short shared-prefix keys, hash-like keys and long keys (two-byte cell lengths)
+    final int kind = r.nextInt(5);
+    if (kind == 4) {
+      final byte[] k = new byte[100 + r.nextInt(Pages.MAX_KEY - 99)];
+      r.nextBytes(k);
+      Arrays.fill(k, 0, 90, (byte) r.nextInt(2));
+      return k;
+    }
     if (kind == 0) {
       final byte[] k = new byte[1 + r.nextInt(6)];
       for (int i = 0; i < k.length; i++) {
@@ -84,7 +90,10 @@ class PageStoreModelTest {
 
   private static byte[] randomValue(final Random r) {
     final int kind = r.nextInt(20);
-    final int len = kind == 0 ? 3000 + r.nextInt(40000) : kind == 1 ? 0 : r.nextInt(120);
+    final int len =
+        kind == 0
+            ? 3000 + r.nextInt(40000)
+            : kind == 1 ? 0 : kind == 2 ? 100 + r.nextInt(2500) : r.nextInt(120);
     final byte[] v = new byte[len];
     r.nextBytes(v);
     return v;
