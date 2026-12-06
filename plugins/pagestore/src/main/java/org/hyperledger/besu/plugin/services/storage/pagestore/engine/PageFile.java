@@ -263,6 +263,99 @@ public final class PageFile implements AutoCloseable {
               java.lang.foreign.ValueLayout.JAVA_LONG,
               java.lang.foreign.ValueLayout.JAVA_LONG));
 
+  // fallocate(fd, mode, offset, len): Linux only; absent elsewhere, where free pages stay allocated
+  private static final java.lang.invoke.MethodHandle FALLOCATE =
+      LINKER
+          .defaultLookup()
+          .find("fallocate")
+          .map(
+              f ->
+                  LINKER.downcallHandle(
+                      f,
+                      java.lang.foreign.FunctionDescriptor.of(
+                          java.lang.foreign.ValueLayout.JAVA_INT,
+                          java.lang.foreign.ValueLayout.JAVA_INT,
+                          java.lang.foreign.ValueLayout.JAVA_INT,
+                          java.lang.foreign.ValueLayout.JAVA_LONG,
+                          java.lang.foreign.ValueLayout.JAVA_LONG)))
+          .orElse(null);
+  private static final int FALLOC_FL_KEEP_SIZE = 0x01;
+  private static final int FALLOC_FL_PUNCH_HOLE = 0x02;
+  private static final int O_RDWR = 2;
+
+  // read-write descriptors per chunk, opened for punching holes. Guarded by punchLock.
+  private final Object punchLock = new Object();
+  private int[] rwFds = new int[0];
+  private boolean punchFailed;
+
+  /** Whether {@link #punch} can give pages back to the file system here. */
+  public boolean canPunch() {
+    return FALLOCATE != null;
+  }
+
+  /**
+   * Gives the disk blocks of pages [pid, pid + pages) back to the file system: they read as zeros
+   * until written again. For free pages only; returns false when holes cannot be punched here.
+   */
+  public boolean punch(final long pid, final long pages) {
+    if (FALLOCATE == null) {
+      return false;
+    }
+    synchronized (punchLock) {
+      if (punchFailed) {
+        return false;
+      }
+      long at = pid;
+      long left = pages;
+      while (left > 0) {
+        final int chunk = (int) (at >>> chunkShift);
+        final long inChunk = Math.min(left, pagesPerChunk() - (at & pageInChunkMask));
+        try {
+          final int rc =
+              (int)
+                  FALLOCATE.invokeExact(
+                      rwFd(chunk),
+                      FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                      offset(at),
+                      inChunk << pageShift);
+          if (rc != 0) {
+            // not supported by this file system: stop trying
+            punchFailed = true;
+            return false;
+          }
+        } catch (final IOException e) {
+          throw new UncheckedIOException(e);
+        } catch (final Throwable t) {
+          throw new IllegalStateException(t);
+        }
+        at += inChunk;
+        left -= inChunk;
+      }
+      return true;
+    }
+  }
+
+  private int rwFd(final int chunk) throws Throwable {
+    if (chunk >= rwFds.length) {
+      final int old = rwFds.length;
+      final int[] grown = Arrays.copyOf(rwFds, chunk + 1);
+      Arrays.fill(grown, old, grown.length, -1);
+      rwFds = grown;
+    }
+    if (rwFds[chunk] < 0) {
+      final Path p = chunkPath(chunk);
+      try (Arena a = Arena.ofConfined()) {
+        final int fd =
+            (int) OPEN.invokeExact(a.allocateFrom(p.toAbsolutePath().toString()), O_RDWR);
+        if (fd < 0) {
+          throw new IOException("open failed: " + p);
+        }
+        rwFds[chunk] = fd;
+      }
+    }
+    return rwFds[chunk];
+  }
+
   private static int openReadOnly(final Path p) throws IOException {
     try (Arena a = Arena.ofConfined()) {
       final int fd = (int) OPEN.invokeExact(a.allocateFrom(p.toAbsolutePath().toString()), 0);
@@ -476,6 +569,14 @@ public final class PageFile implements AutoCloseable {
       }
       for (final int fd : fds) {
         final int rc = (int) CLOSE.invokeExact(fd);
+      }
+      synchronized (punchLock) {
+        for (final int fd : rwFds) {
+          if (fd >= 0) {
+            final int rc = (int) CLOSE.invokeExact(fd);
+          }
+        }
+        punchFailed = true;
       }
     } catch (final IOException e) {
       throw new UncheckedIOException(e);

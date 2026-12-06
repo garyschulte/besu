@@ -326,6 +326,80 @@ public final class PageStore implements AutoCloseable {
     replay();
     checkpointSync();
     buildFilters();
+    startTrimmer();
+  }
+
+  // seconds between passes that give the disk blocks of free pages back (0: never), the free runs
+  // shorter than TRIM_MIN_PAGES are kept, and runs punched per hold of the free lock
+  private static final long TRIM_SECONDS = Long.getLong("pagestore.trimSeconds", 600);
+  private static final int TRIM_MIN_PAGES = Integer.getInteger("pagestore.trimMinPages", 1);
+  private static final int TRIM_BATCH = 256;
+  private volatile Thread trimmer;
+
+  /**
+   * Starts the thread that punches holes in the page file where pages are free, so that free space
+   * a sync left scattered over the file stops taking disk space. A punched page reads as zeros and
+   * gets its blocks back when it is written again; only reusable pages, which no reader or durable
+   * meta reaches, are punched, under the free lock so none is allocated meanwhile.
+   */
+  private void startTrimmer() {
+    if (TRIM_SECONDS <= 0 || !file.canPunch()) {
+      return;
+    }
+    final Thread t =
+        new Thread(
+            () -> {
+              try {
+                // the first pass soon after opening, the next ones once a while
+                Thread.sleep(60_000);
+                while (!closed.get()) {
+                  trimPass();
+                  Thread.sleep(TRIM_SECONDS * 1000);
+                }
+              } catch (final InterruptedException e) {
+                // closing
+              } catch (final RuntimeException e) {
+                if (!closed.get()) {
+                  LOG.warn("free page trimming stopped: {}", e.toString());
+                }
+              }
+            },
+            "pagestore-trim");
+    t.setDaemon(true);
+    trimmer = t;
+    t.start();
+  }
+
+  /** Punches holes where reusable pages were not punched yet. */
+  void trimPass() {
+    final int[] from = {0};
+    final int[] starts = new int[TRIM_BATCH];
+    final int[] lens = new int[TRIM_BATCH];
+    long runs = 0;
+    long pages = 0;
+    final long t0 = System.nanoTime();
+    while (from[0] >= 0 && !closed.get()) {
+      synchronized (free) {
+        final int n = free.untrimmedRuns(from, TRIM_MIN_PAGES, starts, lens);
+        for (int i = 0; i < n; i++) {
+          if (!file.punch(starts[i], lens[i])) {
+            LOG.info("free pages cannot be given back to this file system");
+            return;
+          }
+          free.markTrimmed(starts[i], lens[i]);
+          runs++;
+          pages += lens[i];
+        }
+      }
+    }
+    if (runs > 0) {
+      LOG.info(
+          "gave the disk space of {} free pages ({} MB, {} runs) back in {} ms",
+          pages,
+          pages * config.pageSize() >> 20,
+          runs,
+          (System.nanoTime() - t0) / 1_000_000);
+    }
   }
 
   /**
@@ -2093,6 +2167,15 @@ public final class PageStore implements AutoCloseable {
   public void close() {
     if (!closed.compareAndSet(false, true)) {
       return;
+    }
+    final Thread tr = trimmer;
+    if (tr != null) {
+      tr.interrupt();
+      try {
+        tr.join();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
     }
     writeLock.lock();
     try {

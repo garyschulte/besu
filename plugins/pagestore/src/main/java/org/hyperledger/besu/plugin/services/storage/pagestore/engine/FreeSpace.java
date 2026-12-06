@@ -62,6 +62,8 @@ final class FreeSpace {
   // free runs kept for the free-page bitmap, {start, length}: ordinary writers would break them up
   private final ArrayDeque<long[]> reservedRuns = new ArrayDeque<>();
   private static final int MAX_RESERVED_RUNS = 4;
+  // reusable pages whose disk blocks were given back (punched): cleared as pages are freed anew
+  private final BitSet trimmed = new BitSet();
   private final ArrayDeque<Pending> pending = new ArrayDeque<>();
   // frees of pages that no captured checkpoint image holds: they only wait for readers
   private final ArrayDeque<Pending> uncaptured = new ArrayDeque<>();
@@ -180,9 +182,49 @@ final class FreeSpace {
   }
 
   private void release(final int s, final int n) {
+    trimmed.clear(s, s + n);
     reusable.set(s, s + n);
     reusablePages += n;
     lowWater = Math.min(lowWater, s);
+  }
+
+  /**
+   * Finds runs of reusable pages whose disk blocks were not given back yet, of at least minPages,
+   * from page from[0] on: up to starts.length of them, into starts and lens. Returns how many, and
+   * leaves in from[0] where to go on, or -1 past the last free page.
+   */
+  int untrimmedRuns(final int[] from, final int minPages, final int[] starts, final int[] lens) {
+    int n = 0;
+    int i = from[0];
+    while (true) {
+      i = reusable.nextSetBit(i);
+      if (i < 0) {
+        from[0] = -1;
+        return n;
+      }
+      final int end = reusable.nextClearBit(i);
+      int j = trimmed.nextClearBit(i);
+      while (j < end) {
+        if (n == starts.length) {
+          from[0] = j;
+          return n;
+        }
+        final int t = trimmed.nextSetBit(j);
+        final int k = t < 0 ? end : Math.min(end, t);
+        if (k - j >= minPages) {
+          starts[n] = j;
+          lens[n] = k - j;
+          n++;
+        }
+        j = trimmed.nextClearBit(k);
+      }
+      i = end;
+    }
+  }
+
+  /** The disk blocks of reusable pages [s, s + n) were given back. */
+  void markTrimmed(final int s, final int n) {
+    trimmed.set(s, s + n);
   }
 
   /** Gives back pages allocated and never written: reusable right away. */
