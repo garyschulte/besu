@@ -65,6 +65,9 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
         Boolean.parseBoolean(System.getProperty("pagestore.packStorage", "true"));
     final boolean packAccounts =
         Boolean.parseBoolean(System.getProperty("pagestore.packAccounts", "true"));
+    // trie nodes: branch nodes drop the RLP headers of their child hashes and empty children
+    // (-Dpagestore.packTrie=false keeps them), fixed when the tree is created as well
+    final boolean packTrie = Boolean.parseBoolean(System.getProperty("pagestore.packTrie", "true"));
     this.store =
         PageStore.open(
             dir,
@@ -76,6 +79,10 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
                         (compressStatic && (s.containsStaticData() || isCode(s)))
                             || (packStorage && isStorage(s))
                             || (packAccounts && isAccount(s)))
+                .map(SegmentIdentifier::getId)
+                .toList(),
+            segments.stream()
+                .filter(s -> packTrie && isTrie(s))
                 .map(SegmentIdentifier::getId)
                 .toList());
     for (final SegmentIdentifier s : segments) {
@@ -95,6 +102,11 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
   /** Flat storage slots: values are 32 bytes, padded with zeros (most are small numbers). */
   private static boolean isStorage(final SegmentIdentifier s) {
     return "ACCOUNT_STORAGE_STORAGE".equals(s.getName());
+  }
+
+  /** Trie nodes by location (account and storage tries): RLP branch, extension and leaf nodes. */
+  private static boolean isTrie(final SegmentIdentifier s) {
+    return "TRIE_BRANCH_STORAGE".equals(s.getName());
   }
 
   /** Flat accounts: RLP [nonce, balance, storage root, code hash]; most have no storage or code. */

@@ -32,7 +32,7 @@ final class MergedCursor implements KeyCursor {
   private final int[] pos;
   // the oldest sources: the pages, and trees not in them yet, none holding a key another holds
   private final Cursor[] trees;
-  private final boolean encoded;
+  private final byte codec;
 
   private boolean valid;
   private boolean forward = true;
@@ -41,15 +41,15 @@ final class MergedCursor implements KeyCursor {
   private boolean valueFromTree;
   private int valueTree;
 
-  MergedCursor(final BTree.Ops[] runs, final Cursor tree, final boolean encoded) {
-    this(runs, new Cursor[] {tree}, encoded);
+  MergedCursor(final BTree.Ops[] runs, final Cursor tree, final byte codec) {
+    this(runs, new Cursor[] {tree}, codec);
   }
 
-  MergedCursor(final BTree.Ops[] runs, final Cursor[] trees, final boolean encoded) {
+  MergedCursor(final BTree.Ops[] runs, final Cursor[] trees, final byte codec) {
     this.runs = runs;
     this.pos = new int[runs.length];
     this.trees = trees;
-    this.encoded = encoded;
+    this.codec = codec;
   }
 
   @Override
@@ -261,7 +261,7 @@ final class MergedCursor implements KeyCursor {
     if (valueFromTree) {
       return trees[valueTree].value();
     }
-    return encoded ? ValueCodec.decode(value) : value;
+    return ValueCodec.decode(codec, value);
   }
 
   @Override

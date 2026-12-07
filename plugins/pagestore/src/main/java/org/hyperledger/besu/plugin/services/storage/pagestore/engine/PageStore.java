@@ -52,8 +52,9 @@ public final class PageStore implements AutoCloseable {
 
   private static final long MAGIC = 0x5453_4750_5553_4542L; // "BESUPGST"
   // 2: a flags byte per tree; 3: 4-byte leaf slots, key and value lengths in the cells;
-  // 4: a separator prefix per branch page (format 3 branch pages read as having none)
-  private static final int FORMAT = 4;
+  // 4: a separator prefix per branch page (format 3 branch pages read as having none);
+  // 5: a codec per tree (0 none, 1 general, 2 trie nodes) where the flag byte was 0 or 1
+  private static final int FORMAT = 5;
   private static final int MIN_FORMAT = 3;
   private static final String DATA_FILE = "data.pages";
 
@@ -185,7 +186,7 @@ public final class PageStore implements AutoCloseable {
   private volatile KeyFilter[] filters = new KeyFilter[0];
   private final List<Thread> filterBuilders = new ArrayList<>();
   // per tree: values carry a ValueCodec header, compressed when worth it
-  private boolean[] encoded;
+  private byte[] encoded; // ValueCodec per tree
   private final Supplier<Roots> currentSupplier = () -> this.current;
   private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -264,7 +265,8 @@ public final class PageStore implements AutoCloseable {
       final Path dir,
       final Config config,
       final List<byte[]> wantedTrees,
-      final List<byte[]> compressedTrees) {
+      final List<byte[]> compressedTrees,
+      final List<byte[]> trieTrees) {
     this.dir = dir;
     this.config = config;
     try {
@@ -283,7 +285,7 @@ public final class PageStore implements AutoCloseable {
     final long[] roots;
     if (meta == null) {
       treeIds = new ArrayList<>();
-      encoded = new boolean[0];
+      encoded = new byte[0];
       roots = new long[0];
       free = new FreeSpace(file, 2);
       checkpointSeq = 0;
@@ -318,7 +320,12 @@ public final class PageStore implements AutoCloseable {
         r = Arrays.copyOf(r, r.length + 1);
         // a tree's encoding is fixed when it is created, whatever later opens ask for
         encoded = Arrays.copyOf(encoded, encoded.length + 1);
-        encoded[encoded.length - 1] = compressedTrees.stream().anyMatch(c -> Arrays.equals(c, id));
+        encoded[encoded.length - 1] =
+            trieTrees.stream().anyMatch(c -> Arrays.equals(c, id))
+                ? ValueCodec.TRIE
+                : compressedTrees.stream().anyMatch(c -> Arrays.equals(c, id))
+                    ? ValueCodec.GENERAL
+                    : ValueCodec.NONE;
       }
     }
     current = new Roots(current.version, current.seq, current.applied, r, NO_RUNS, NO_RUNS);
@@ -566,7 +573,7 @@ public final class PageStore implements AutoCloseable {
   }
 
   public static PageStore open(final Path dir, final Config config, final List<byte[]> trees) {
-    return new PageStore(dir, config, trees, List.of());
+    return new PageStore(dir, config, trees, List.of(), List.of());
   }
 
   /** Opens the store; values of new trees listed in compressedTrees are compressed. */
@@ -575,15 +582,25 @@ public final class PageStore implements AutoCloseable {
       final Config config,
       final List<byte[]> trees,
       final List<byte[]> compressedTrees) {
-    return new PageStore(dir, config, trees, compressedTrees);
+    return open(dir, config, trees, compressedTrees, List.of());
+  }
+
+  /** Opens the store; values of new trees listed in trieTrees use the trie-node codec. */
+  public static PageStore open(
+      final Path dir,
+      final Config config,
+      final List<byte[]> trees,
+      final List<byte[]> compressedTrees,
+      final List<byte[]> trieTrees) {
+    return new PageStore(dir, config, trees, compressedTrees, trieTrees);
   }
 
   public boolean isCompressed(final int tree) {
-    return encoded[tree];
+    return encoded[tree] != ValueCodec.NONE;
   }
 
   private byte[] decode(final int tree, final byte[] stored) {
-    return encoded[tree] ? ValueCodec.decode(stored) : stored;
+    return ValueCodec.decode(encoded[tree], stored);
   }
 
   public int indexOf(final byte[] treeId) {
@@ -1300,7 +1317,7 @@ public final class PageStore implements AutoCloseable {
       if (done) {
         throw new IllegalStateException("the bulk writer is committed or rolled back");
       }
-      final byte[] stored = encoded[tree] ? ValueCodec.encode(value) : value;
+      final byte[] stored = ValueCodec.encode(encoded[tree], value);
       addToFilter(tree, key); // before the commit publishes it
       if (builder == null) {
         if (lastKey != null && Arrays.compareUnsigned(key, lastKey) <= 0) {
@@ -1915,7 +1932,7 @@ public final class PageStore implements AutoCloseable {
       s.set(SHORT, at, (short) id.length);
       MemorySegment.copy(id, 0, s, BYTE, at + 2, id.length);
       s.set(LONG, at + 2 + id.length, roots[i]);
-      s.set(BYTE, at + 10 + id.length, (byte) (encoded[i] ? 1 : 0));
+      s.set(BYTE, at + 10 + id.length, encoded[i]);
       at += 11 + id.length;
     }
     if (at > p + ps - 4) {
@@ -1939,7 +1956,7 @@ public final class PageStore implements AutoCloseable {
       long walSeq,
       List<byte[]> treeIds,
       long[] roots,
-      boolean[] encoded) {}
+      byte[] encoded) {}
 
   private Meta readMeta() {
     if (file.fileSize() < 2L * config.pageSize()) {
@@ -1965,7 +1982,7 @@ public final class PageStore implements AutoCloseable {
     }
     final int ps = s.get(INT, p + 12);
     if (ps != config.pageSize()) {
-      return new Meta(ps, 0, 0, 0, 0, 0, 0, 0, List.of(), new long[0], new boolean[0]);
+      return new Meta(ps, 0, 0, 0, 0, 0, 0, 0, List.of(), new long[0], new byte[0]);
     }
     final CRC32C crc = new CRC32C();
     crc.update(s.asSlice(p, ps - 4).asByteBuffer());
@@ -1990,14 +2007,14 @@ public final class PageStore implements AutoCloseable {
     final int trees = s.get(INT, p + 64);
     final List<byte[]> ids = new ArrayList<>(trees);
     final long[] roots = new long[trees];
-    final boolean[] enc = new boolean[trees];
+    final byte[] enc = new byte[trees];
     long at = p + 68;
     for (int i = 0; i < trees; i++) {
       final int len = s.get(SHORT, at) & 0xFFFF;
       ids.add(Pages.copyBytes(s, at + 2, len));
       roots[i] = s.get(LONG, at + 2 + len);
       if (format >= 2) {
-        enc[i] = s.get(BYTE, at + 10 + len) != 0;
+        enc[i] = s.get(BYTE, at + 10 + len);
         at += 11 + len;
       } else {
         at += 10 + len;
@@ -2100,7 +2117,12 @@ public final class PageStore implements AutoCloseable {
         if (st.entries > 0) {
           sb.append(
               String.format(
-                  "  tree %-28s %s%s%n", treeName(treeIds.get(t)), st, encoded[t] ? " [lz4]" : ""));
+                  "  tree %-28s %s%s%n",
+                  treeName(treeIds.get(t)),
+                  st,
+                  encoded[t] == ValueCodec.GENERAL
+                      ? " [lz4]"
+                      : encoded[t] == ValueCodec.TRIE ? " [trie]" : ""));
         }
       }
     }

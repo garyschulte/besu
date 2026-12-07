@@ -58,9 +58,13 @@ class PageStoreModelTest {
   private static final List<byte[]> TREES = List.of(new byte[] {1}, new byte[] {2}, new byte[] {3});
 
   private PageStore open(final int pageSize) {
-    // tree 2 is compressed: the model test covers the encoded value path too
+    // tree 2 is compressed and tree 1 uses the trie-node codec: the model test covers both
     return PageStore.open(
-        dir, new PageStore.Config(pageSize, false, 1L << 20, 60_000), TREES, List.of(TREES.get(2)));
+        dir,
+        new PageStore.Config(pageSize, false, 1L << 20, 60_000),
+        TREES,
+        List.of(TREES.get(2)),
+        List.of(TREES.get(1)));
   }
 
   private static byte[] randomKey(final Random r) {

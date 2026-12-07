@@ -64,15 +64,15 @@ public final class Batch {
   }
 
   /** Replaces the values of the flagged trees by their encoded form. */
-  void encode(final boolean[] encodedTrees) {
-    for (int t = 0; t < ops.length && t < encodedTrees.length; t++) {
-      if (!encodedTrees[t] || sizes[t] == 0) {
+  void encode(final byte[] codecs) {
+    for (int t = 0; t < ops.length && t < codecs.length; t++) {
+      if (codecs[t] == ValueCodec.NONE || sizes[t] == 0) {
         continue;
       }
       final Op[] arr = ops[t];
       for (int i = 0; i < sizes[t]; i++) {
         if (arr[i].val != null) {
-          arr[i] = new Op(arr[i].key, ValueCodec.encode(arr[i].val));
+          arr[i] = new Op(arr[i].key, ValueCodec.encode(codecs[t], arr[i].val));
         }
       }
     }

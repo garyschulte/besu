@@ -33,17 +33,17 @@ public final class Cursor implements KeyCursor {
   private int depth = -1; // index of the leaf level, -1 when unpositioned
   private boolean valid;
 
-  private final boolean encoded;
+  private final byte codec;
 
   public Cursor(final BTree tree, final long root) {
-    this(tree, root, false);
+    this(tree, root, ValueCodec.NONE);
   }
 
-  public Cursor(final BTree tree, final long root, final boolean encoded) {
+  public Cursor(final BTree tree, final long root, final byte codec) {
     this.tree = tree;
     this.file = tree.file();
     this.root = root;
-    this.encoded = encoded;
+    this.codec = codec;
   }
 
   @Override
@@ -249,7 +249,7 @@ public final class Cursor implements KeyCursor {
   public byte[] value() {
     final long pid = pids[depth];
     final byte[] stored = tree.readValue(file.segment(pid), file.offset(pid), idx[depth]);
-    return encoded ? ValueCodec.decode(stored) : stored;
+    return ValueCodec.decode(codec, stored);
   }
 
   /** Compares the current key with the given key without copying it. */

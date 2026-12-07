@@ -130,4 +130,113 @@ class ValueCodecTest {
       roundTrip(v);
     }
   }
+
+  /** RLP of a branch node with the given children (null for empty) and an empty value. */
+  private static byte[] branch(final byte[][] kids) {
+    final java.io.ByteArrayOutputStream p = new java.io.ByteArrayOutputStream();
+    for (final byte[] k : kids) {
+      if (k == null) {
+        p.write(0x80);
+      } else {
+        p.write(0xa0);
+        p.writeBytes(k);
+      }
+    }
+    p.write(0x80);
+    final byte[] body = p.toByteArray();
+    final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    if (body.length <= 55) {
+      out.write(0xc0 + body.length);
+    } else if (body.length <= 255) {
+      out.write(0xf8);
+      out.write(body.length);
+    } else {
+      out.write(0xf9);
+      out.write(body.length >>> 8);
+      out.write(body.length & 0xff);
+    }
+    out.writeBytes(body);
+    return out.toByteArray();
+  }
+
+  private static byte[] trieRoundTrip(final byte[] v) {
+    final byte[] e = ValueCodec.encode(ValueCodec.TRIE, v);
+    assertThat(ValueCodec.decode(ValueCodec.TRIE, e)).isEqualTo(v);
+    return e;
+  }
+
+  @Test
+  void trieBranchNodesDropTheirItemHeaders() {
+    final Random r = new Random(4);
+    for (int kids = 0; kids <= 16; kids++) {
+      for (int trial = 0; trial < 50; trial++) {
+        final byte[][] k = new byte[16][];
+        final java.util.List<Integer> slots = new java.util.ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+          slots.add(i);
+        }
+        java.util.Collections.shuffle(slots, r);
+        for (int i = 0; i < kids; i++) {
+          k[slots.get(i)] = new byte[32];
+          r.nextBytes(k[slots.get(i)]);
+        }
+        final byte[] node = branch(k);
+        // header, a 0xa0 per child, a 0x80 per empty child and the value: 3 bytes for the bitmap
+        assertThat(trieRoundTrip(node)).hasSize(3 + 32 * kids);
+      }
+    }
+  }
+
+  @Test
+  void otherTrieValuesKeepTheirBytes() {
+    final Random r = new Random(5);
+    // a leaf node: [compact path, value]
+    final byte[] leaf = java.util.HexFormat.of().parseHex("e3a120" + "11".repeat(32) + "05");
+    assertThat(trieRoundTrip(leaf)).isEqualTo(leaf);
+    // a branch with a value, or an inline child, stays as it is
+    final byte[][] k = new byte[16][];
+    k[3] = new byte[32];
+    k[9] = new byte[32];
+    final byte[] withValue = branch(k);
+    withValue[withValue.length - 1] = 0x07;
+    assertThat(trieRoundTrip(withValue)).isEqualTo(withValue);
+    // the same branch with a long-form header where the short one fits is not canonical: kept
+    final byte[] one =
+        branch(
+            new byte[][] {
+              new byte[32],
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null
+            });
+    final byte[] longForm = new byte[one.length + 1];
+    longForm[0] = (byte) 0xf8;
+    longForm[1] = (byte) (one.length - 1);
+    System.arraycopy(one, 1, longForm, 2, one.length - 1);
+    assertThat(trieRoundTrip(longForm)).isEqualTo(longForm);
+    // values that are not lists, e.g. the world state root hash, and empty values
+    final byte[] hash = new byte[32];
+    r.nextBytes(hash);
+    hash[0] = 0x12;
+    assertThat(trieRoundTrip(hash)).hasSize(33);
+    assertThat(trieRoundTrip(new byte[0])).isEmpty();
+    // anything else round trips
+    for (int i = 0; i < 20_000; i++) {
+      final byte[] v = new byte[r.nextInt(600)];
+      r.nextBytes(v);
+      trieRoundTrip(v);
+    }
+  }
 }
