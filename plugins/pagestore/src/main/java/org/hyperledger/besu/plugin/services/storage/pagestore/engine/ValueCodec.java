@@ -33,10 +33,87 @@ final class ValueCodec {
   static final int MAX_ZEROS = 0x7F;
   static final int MIN_COMPRESS = 64;
 
+  /**
+   * | TAIL_CODE, TAIL_ROOT: an account's RLP with the empty code hash at its end, the empty storage
+   * root before that, or both, each with its 0xa0 string header, dropped (66 bytes for most
+   * accounts).
+   */
+  static final int TAIL = 0x10;
+
+  static final int TAIL_CODE = 1;
+  static final int TAIL_ROOT = 2;
+  private static final int HASH_ITEM = 33; // 0xa0 || 32-byte hash
+  private static final byte[] EMPTY_CODE_ITEM =
+      item("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+  private static final byte[] EMPTY_ROOT_ITEM =
+      item("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
+
+  private static byte[] item(final String hash) {
+    final byte[] h = java.util.HexFormat.of().parseHex(hash);
+    final byte[] out = new byte[HASH_ITEM];
+    out[0] = (byte) 0xa0;
+    System.arraycopy(h, 0, out, 1, 32);
+    return out;
+  }
+
+  private static boolean itemAt(final byte[] v, final int at, final byte[] item) {
+    return at >= 0 && Arrays.equals(v, at, at + HASH_ITEM, item, 0, HASH_ITEM);
+  }
+
+  /** The value without its empty root and code hash items, or null if it ends in neither. */
+  private static byte[] dropTail(final byte[] value) {
+    final int n = value.length;
+    final boolean code = itemAt(value, n - HASH_ITEM, EMPTY_CODE_ITEM);
+    final boolean root = itemAt(value, n - 2 * HASH_ITEM, EMPTY_ROOT_ITEM);
+    if (!code && !root) {
+      return null;
+    }
+    final int flags = (code ? TAIL_CODE : 0) | (root ? TAIL_ROOT : 0);
+    final byte[] out = new byte[1 + n - (code ? HASH_ITEM : 0) - (root ? HASH_ITEM : 0)];
+    out[0] = (byte) (TAIL | flags);
+    if (root) {
+      System.arraycopy(value, 0, out, 1, n - 2 * HASH_ITEM);
+      if (!code) {
+        System.arraycopy(value, n - HASH_ITEM, out, 1 + n - 2 * HASH_ITEM, HASH_ITEM);
+      }
+    } else {
+      System.arraycopy(value, 0, out, 1, n - HASH_ITEM);
+    }
+    return out;
+  }
+
+  private static byte[] restoreTail(final byte[] stored) {
+    final boolean code = (stored[0] & TAIL_CODE) != 0;
+    final boolean root = (stored[0] & TAIL_ROOT) != 0;
+    final int body = stored.length - 1;
+    final byte[] out = new byte[body + (code ? HASH_ITEM : 0) + (root ? HASH_ITEM : 0)];
+    if (root) {
+      // the root item goes before the last item of the body unless the code item went too
+      final int before = code ? body : body - HASH_ITEM;
+      System.arraycopy(stored, 1, out, 0, before);
+      System.arraycopy(EMPTY_ROOT_ITEM, 0, out, before, HASH_ITEM);
+      if (code) {
+        System.arraycopy(EMPTY_CODE_ITEM, 0, out, before + HASH_ITEM, HASH_ITEM);
+      } else {
+        System.arraycopy(stored, 1 + before, out, before + HASH_ITEM, HASH_ITEM);
+      }
+    } else {
+      System.arraycopy(stored, 1, out, 0, body);
+      System.arraycopy(EMPTY_CODE_ITEM, 0, out, body, HASH_ITEM);
+    }
+    return out;
+  }
+
   private static final ThreadLocal<byte[][]> SCRATCH = ThreadLocal.withInitial(() -> new byte[1][]);
 
   static byte[] encode(final byte[] value) {
     final int n = value.length;
+    if (n >= HASH_ITEM) {
+      final byte[] t = dropTail(value);
+      if (t != null) {
+        return t;
+      }
+    }
     if (n >= MIN_COMPRESS) {
       final byte[][] holder = SCRATCH.get();
       final int need = 5 + Lz4.maxCompressedLength(n);
@@ -77,6 +154,9 @@ final class ValueCodec {
       final byte[] out = new byte[z + stored.length - 1];
       System.arraycopy(stored, 1, out, z, stored.length - 1);
       return out;
+    }
+    if ((stored[0] & ~(TAIL_CODE | TAIL_ROOT)) == TAIL) {
+      return restoreTail(stored);
     }
     if (stored[0] != LZ4) {
       throw new IllegalStateException("unknown value encoding " + stored[0]);

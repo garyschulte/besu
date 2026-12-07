@@ -56,11 +56,15 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
       final Path dir, final PageStore.Config config, final List<SegmentIdentifier> segments) {
     // append-only data (blocks, receipts, trie logs) is compressed; state is not, so that the reads
     // on the block processing path never decompress. Storage slot values only drop their leading
-    // zeros, which a read puts back with a copy (-Dpagestore.packStorage=false keeps them)
+    // zeros, which a read puts back with a copy (-Dpagestore.packStorage=false keeps them).
+    // Accounts drop the empty storage root and code hash most of them end with
+    // (-Dpagestore.packAccounts=false keeps them). Either is fixed when the tree is created.
     final boolean compressStatic =
         Boolean.parseBoolean(System.getProperty("pagestore.compressStatic", "true"));
     final boolean packStorage =
         Boolean.parseBoolean(System.getProperty("pagestore.packStorage", "true"));
+    final boolean packAccounts =
+        Boolean.parseBoolean(System.getProperty("pagestore.packAccounts", "true"));
     this.store =
         PageStore.open(
             dir,
@@ -70,7 +74,8 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
                 .filter(
                     s ->
                         (compressStatic && (s.containsStaticData() || isCode(s)))
-                            || (packStorage && isStorage(s)))
+                            || (packStorage && isStorage(s))
+                            || (packAccounts && isAccount(s)))
                 .map(SegmentIdentifier::getId)
                 .toList());
     for (final SegmentIdentifier s : segments) {
@@ -90,6 +95,11 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
   /** Flat storage slots: values are 32 bytes, padded with zeros (most are small numbers). */
   private static boolean isStorage(final SegmentIdentifier s) {
     return "ACCOUNT_STORAGE_STORAGE".equals(s.getName());
+  }
+
+  /** Flat accounts: RLP [nonce, balance, storage root, code hash]; most have no storage or code. */
+  private static boolean isAccount(final SegmentIdentifier s) {
+    return "ACCOUNT_INFO_STATE".equals(s.getName());
   }
 
   public PageStore store() {
