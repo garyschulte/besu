@@ -130,14 +130,13 @@ public final class Cursor implements KeyCursor {
     if (root == 0) {
       return false;
     }
-    final int h = Pages.head(key);
     long pid = root;
     int level = 0;
     while (true) {
       final MemorySegment s = file.segment(pid);
       final long p = file.offset(pid);
       if (s.get(BYTE, p) == BRANCH) {
-        final int i = Pages.branchSearch(s, p, key, h);
+        final int i = Pages.branchSearch(s, p, key);
         push(level++, pid, i);
         pid = Pages.branchChild(s, p, i);
       } else {

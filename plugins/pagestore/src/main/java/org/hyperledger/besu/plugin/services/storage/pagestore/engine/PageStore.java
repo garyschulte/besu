@@ -51,8 +51,9 @@ public final class PageStore implements AutoCloseable {
   private static final long STAGE_FLUSH_PAGES = Long.getLong("pagestore.stageFlushPages", 8192);
 
   private static final long MAGIC = 0x5453_4750_5553_4542L; // "BESUPGST"
-  // 2: a flags byte per tree; 3: 4-byte leaf slots, key and value lengths in the cells
-  private static final int FORMAT = 3;
+  // 2: a flags byte per tree; 3: 4-byte leaf slots, key and value lengths in the cells;
+  // 4: a separator prefix per branch page (format 3 branch pages read as having none)
+  private static final int FORMAT = 4;
   private static final int MIN_FORMAT = 3;
   private static final String DATA_FILE = "data.pages";
 

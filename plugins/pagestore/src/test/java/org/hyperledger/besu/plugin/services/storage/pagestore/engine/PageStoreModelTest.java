@@ -270,6 +270,104 @@ class PageStoreModelTest {
   }
 
   @Test
+  @SuppressWarnings("unchecked")
+  void storageLikeKeysShareBranchPrefixes() {
+    // account hash || slot hash under few accounts: separators share long prefixes, which branch
+    // pages store once; splits and rewrites must keep every key reachable
+    PageStore store = open(4096);
+    final Random r = new Random(7);
+    final byte[][] accounts = new byte[40][32];
+    for (final byte[] a : accounts) {
+      r.nextBytes(a);
+    }
+    // a few accounts that differ only in their last byte
+    for (int i = 1; i < 4; i++) {
+      accounts[i] = accounts[0].clone();
+      accounts[i][31] = (byte) (accounts[0][31] + i);
+    }
+    final NavigableMap<Key, byte[]>[] model = new NavigableMap[TREES.size()];
+    for (int t = 0; t < model.length; t++) {
+      model[t] = new TreeMap<>();
+    }
+    final List<byte[]> known = new ArrayList<>();
+    for (int round = 0; round < 6; round++) {
+      final Batch b = new Batch(TREES.size());
+      for (int i = 0; i < 35_000; i++) {
+        if (!known.isEmpty() && r.nextInt(8) == 0) {
+          final byte[] k = known.get(r.nextInt(known.size()));
+          b.delete(0, k);
+          model[0].remove(new Key(k));
+          continue;
+        }
+        final byte[] k = new byte[64];
+        System.arraycopy(accounts[r.nextInt(accounts.length)], 0, k, 0, 32);
+        for (int j = 32; j < 64; j++) {
+          k[j] = (byte) r.nextInt();
+        }
+        final byte[] v = new byte[1 + r.nextInt(32)];
+        r.nextBytes(v);
+        b.put(0, k, v);
+        model[0].put(new Key(k), v);
+        known.add(k);
+      }
+      store.commit(b);
+      store.checkpointSync();
+      if (round == 3) {
+        store.close();
+        store = open(4096);
+      }
+    }
+    verify(store, model, r);
+    try (PageStore.View v = store.view()) {
+      for (int i = 0; i < 5000; i++) {
+        final byte[] a = accounts[r.nextInt(accounts.length)];
+        final byte[] probe;
+        switch (r.nextInt(4)) {
+          case 0 -> probe = a.clone();
+          case 1 -> probe = Arrays.copyOf(a, 32 + 1 + r.nextInt(32));
+          case 2 -> {
+            final Key near = model[0].ceilingKey(new Key(Arrays.copyOf(a, 40)));
+            probe = near == null ? a.clone() : near.b.clone();
+            probe[63] ^= 1;
+          }
+          default -> {
+            probe = Arrays.copyOf(a, 64);
+            for (int j = 32; j < 64; j++) {
+              probe[j] = (byte) r.nextInt();
+            }
+          }
+        }
+        assertThat(store.get(0, probe)).isEqualTo(model[0].get(new Key(probe)));
+        final Map.Entry<Key, byte[]> ge = model[0].ceilingEntry(new Key(probe));
+        final KeyCursor g = v.cursor(0).seekGE(probe);
+        if (ge == null) {
+          assertThat(g.isValid()).isFalse();
+        } else {
+          assertThat(g.key()).isEqualTo(ge.getKey().b);
+        }
+        final Map.Entry<Key, byte[]> le = model[0].floorEntry(new Key(probe));
+        final KeyCursor l = v.cursor(0).seekLE(probe);
+        if (le == null) {
+          assertThat(l.isValid()).isFalse();
+        } else {
+          assertThat(l.key()).isEqualTo(le.getKey().b);
+        }
+      }
+    }
+    // separators stored without the prefix a page shares: more children than 4 KB of full
+    // 34-byte separators hold (80), less than ideal where a page spans two accounts
+    final String stats = store.analyze();
+    final java.util.regex.Matcher m =
+        java.util.regex.Pattern.compile("leaves=([\\d,]+).*branches=([\\d,]+)").matcher(stats);
+    assertThat(m.find()).as(stats).isTrue();
+    final long leaves = Long.parseLong(m.group(1).replace(",", ""));
+    final long branches = Long.parseLong(m.group(2).replace(",", ""));
+    assertThat(leaves).as(stats).isGreaterThan(1000);
+    assertThat(branches * 50).as(stats).isLessThan(leaves);
+    store.close();
+  }
+
+  @Test
   void snapshotIsolation() {
     final PageStore store = open(4096);
     final Batch b = new Batch(TREES.size());

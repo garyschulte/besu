@@ -27,10 +27,11 @@ import java.nio.ByteOrder;
  * header (16 bytes)
  *   0  u8   type (LEAF / BRANCH)
  *   2  u16  count
- *   4  u16  leaf: length of the key prefix all keys of the page share
- *   6  u16  leaf: offset of that prefix (stored above the cells)
+ *   4  u16  length of the key prefix all keys (leaf) or separators (branch) of the page share
+ *   6  u16  offset of that prefix (stored above the cells)
  *   8  u64  leftmost child (branch only)
- * leaf keys are stored without the shared prefix: cell key length and slot head refer to the suffix
+ * keys and separators are stored without the shared prefix: cell key length and slot head refer
+ *   to the suffix (branch pages written before format 4 have no prefix)
  * leaf slots, 4 bytes each, sorted by key:
  *   0  u16  cell offset
  *   2  u16  key head: the first 2 suffix bytes, big endian, zero padded (compared unsigned)
@@ -38,8 +39,9 @@ import java.nio.ByteOrder;
  *   or the u64 first page of its overflow run (and the tail of the value, with TAIL_BIT)
  *   lengths below 0x80 take one byte, below 0x4000 two: 0x80 | high bits, then the low byte
  *   value info: an inline value's length as above, or 0xC0 (0xE0 with TAIL_BIT) and a u32 length
- * branch slots, 16 bytes each: u16 cell offset, u16 key length, u32 head, u64 child
- * branch cell: separator key bytes. Child i holds the keys k with sep[i] <= k < sep[i+1],
+ * branch slots, 16 bytes each: u16 cell offset, u16 suffix length, u32 head (first 4 suffix bytes),
+ *   u64 child
+ * branch cell: separator suffix bytes. Child i holds the keys k with sep[i] <= k < sep[i+1],
  *   the leftmost child the keys below sep[0].
  * </pre>
  */
@@ -148,7 +150,7 @@ public final class Pages {
   }
 
   /**
-   * Compares a key with the prefix of a leaf: negative when the key sorts before every key with
+   * Compares a key with the prefix of a page: negative when the key sorts before every key with
    * that prefix, positive when after, 0 when the key starts with it.
    */
   static int comparePrefix(final byte[] k, final MemorySegment s, final long p, final int pl) {
@@ -310,10 +312,18 @@ public final class Pages {
   }
 
   /** Index of the child to descend into for the key: -1 for the leftmost child. */
-  static int branchSearch(
-      final MemorySegment s, final long p, final byte[] key, final int keyHead) {
+  static int branchSearch(final MemorySegment s, final long p, final byte[] key) {
+    final int cnt = count(s, p);
+    final int pl = prefixLen(s, p);
+    if (pl > 0) {
+      final int c = comparePrefix(key, s, p, pl);
+      if (c != 0) {
+        return c < 0 ? -1 : cnt - 1;
+      }
+    }
+    final int keyHead = head(key, pl);
     int lo = 0;
-    int hi = count(s, p) - 1;
+    int hi = cnt - 1;
     // find the last separator <= key
     while (lo <= hi) {
       final int mid = (lo + hi) >>> 1;
@@ -322,7 +332,7 @@ public final class Pages {
       if (c == 0) {
         final int off = s.get(SHORT, slot) & 0xFFFF;
         final int len = s.get(SHORT, slot + 2) & 0xFFFF;
-        c = compare(key, s, p + off, len);
+        c = compare(key, pl, s, p + off, len);
       }
       if (c >= 0) {
         lo = mid + 1;
@@ -331,6 +341,38 @@ public final class Pages {
       }
     }
     return lo - 1;
+  }
+
+  /** Compares a key with the full separator (prefix and suffix) of branch entry i. */
+  static int compareBranchKey(final byte[] k, final MemorySegment s, final long p, final int i) {
+    final int pl = prefixLen(s, p);
+    if (pl > 0) {
+      final int c = comparePrefix(k, s, p, pl);
+      if (c != 0) {
+        return c;
+      }
+    }
+    final long slot = branchSlot(p, i);
+    return compare(k, pl, s, p + (s.get(SHORT, slot) & 0xFFFF), s.get(SHORT, slot + 2) & 0xFFFF);
+  }
+
+  /** The full separator (prefix and suffix) of branch entry i. */
+  static byte[] branchKey(final MemorySegment s, final long p, final int i) {
+    final int pl = prefixLen(s, p);
+    final long slot = branchSlot(p, i);
+    final int len = s.get(SHORT, slot + 2) & 0xFFFF;
+    final byte[] out = new byte[pl + len];
+    if (pl > 0) {
+      MemorySegment.copy(s, BYTE, p + prefixOff(s, p), out, 0, pl);
+    }
+    MemorySegment.copy(s, BYTE, p + (s.get(SHORT, slot) & 0xFFFF), out, pl, len);
+    return out;
+  }
+
+  /** Length of the common prefix of a and b. */
+  static int commonPrefix(final byte[] a, final byte[] b) {
+    final int m = java.util.Arrays.mismatch(a, b);
+    return m < 0 ? a.length : m;
   }
 
   static byte[] copyBytes(final MemorySegment s, final long off, final int len) {

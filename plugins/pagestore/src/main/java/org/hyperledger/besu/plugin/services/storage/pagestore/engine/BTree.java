@@ -142,7 +142,6 @@ public final class BTree {
     if (root == 0) {
       return 0;
     }
-    final int h = Pages.head(key);
     long pid = root;
     int depth = height(root);
     while (depth > 1) {
@@ -151,7 +150,7 @@ public final class BTree {
       if (s.get(BYTE, p) != BRANCH) {
         return pid; // the height was off: a leaf, read through the mapping already
       }
-      pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key, h));
+      pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key));
       depth--;
     }
     if (pid != skip) {
@@ -174,7 +173,6 @@ public final class BTree {
     if (root == 0) {
       return null;
     }
-    final int h = Pages.head(key);
     long pid = root;
     final PageFile f = file;
     int depth = PREAD_LEAVES ? height(root) : Integer.MAX_VALUE;
@@ -190,7 +188,7 @@ public final class BTree {
       final MemorySegment s = f.segment(pid);
       final long p = f.offset(pid);
       if (s.get(BYTE, p) == BRANCH) {
-        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key, h));
+        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key));
         depth--;
         continue;
       }
@@ -203,7 +201,6 @@ public final class BTree {
     if (root == 0) {
       return false;
     }
-    final int h = Pages.head(key);
     long pid = root;
     int depth = PREAD_LEAVES ? height(root) : Integer.MAX_VALUE;
     while (true) {
@@ -217,7 +214,7 @@ public final class BTree {
       final MemorySegment s = file.segment(pid);
       final long p = file.offset(pid);
       if (s.get(BYTE, p) == BRANCH) {
-        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key, h));
+        pid = Pages.branchChild(s, p, Pages.branchSearch(s, p, key));
         depth--;
         continue;
       }
@@ -440,6 +437,7 @@ public final class BTree {
       for (int i = 0; i < cnt; i++) {
         used += BRANCH_SLOT + (s.get(SHORT, Pages.branchSlot(p, i) + 2) & 0xFFFF);
       }
+      used += Pages.prefixLen(s, p);
       st.branchUsedBytes += used;
       for (int i = -1; i < cnt; i++) {
         analyze(Pages.branchChild(s, p, i), level + 1, st);
@@ -1147,13 +1145,10 @@ public final class BTree {
       final byte[][] keys = ops.keys();
       while (j < hi) {
         // the child holding the next key, then the keys up to the child after it
-        final int c = Pages.branchSearch(s, p, keys[j], Pages.head(keys[j]));
+        final int c = Pages.branchSearch(s, p, keys[j]);
         final int end;
         if (c + 1 < cnt) {
-          final long slot = Pages.branchSlot(p, c + 1);
-          final long off = p + (s.get(SHORT, slot) & 0xFFFF);
-          final int len = s.get(SHORT, slot + 2) & 0xFFFF;
-          end = lowerBound(keys, j + 1, hi, s, off, len);
+          end = lowerBound(keys, j + 1, hi, s, p, c + 1);
         } else {
           end = hi;
         }
@@ -1178,7 +1173,7 @@ public final class BTree {
           break;
         }
       }
-      if (oneToOne) {
+      if (oneToOne && !uncompressed(s, p, cnt)) {
         // same separators: copy the page and patch the child pointers
         alloc.safePoint();
         final long npid = alloc.allocate(1);
@@ -1203,10 +1198,7 @@ public final class BTree {
         if (c < 0) {
           sep = null;
         } else {
-          final long slot = Pages.branchSlot(p, c);
-          sep =
-              Pages.copyBytes(
-                  s, p + (s.get(SHORT, slot) & 0xFFFF), s.get(SHORT, slot + 2) & 0xFFFF);
+          sep = Pages.branchKey(s, p, c);
         }
         final List<Node> r = repl[c + 1];
         if (r == null) {
@@ -1241,8 +1233,8 @@ public final class BTree {
     private List<Node> graftBranch(
         final long pid, final MemorySegment s, final long p, final Graft g) {
       final int cnt = Pages.count(s, p);
-      final int c = Pages.branchSearch(s, p, g.first(), Pages.head(g.first()));
-      final int cl = Pages.branchSearch(s, p, g.last(), Pages.head(g.last()));
+      final int c = Pages.branchSearch(s, p, g.first());
+      final int cl = Pages.branchSearch(s, p, g.last());
       byte[] raised = null;
       if (cl != c) {
         if (cl != c + 1) {
@@ -1266,10 +1258,7 @@ public final class BTree {
         } else if (i == c + 1 && raised != null) {
           sep = raised;
         } else {
-          final long slot = Pages.branchSlot(p, i);
-          sep =
-              Pages.copyBytes(
-                  s, p + (s.get(SHORT, slot) & 0xFFFF), s.get(SHORT, slot + 2) & 0xFFFF);
+          sep = Pages.branchKey(s, p, i);
         }
         if (i == c) {
           entries.add(new Node(sep, res.get(0).pid));
@@ -1336,19 +1325,19 @@ public final class BTree {
       return new List[n];
     }
 
-    /** First index in [lo, hi) whose key is >= the page key. */
+    /** First index in [lo, hi) whose key is >= separator i of the branch. */
     private int lowerBound(
         final byte[][] keys,
         final int lo,
         final int hi,
         final MemorySegment s,
-        final long off,
-        final int len) {
+        final long p,
+        final int i) {
       int a = lo;
       int b = hi;
       while (a < b) {
         final int mid = (a + b) >>> 1;
-        if (Pages.compare(keys[mid], s, off, len) < 0) {
+        if (Pages.compareBranchKey(keys[mid], s, p, i) < 0) {
           a = mid + 1;
         } else {
           b = mid;
@@ -1357,38 +1346,74 @@ public final class BTree {
       return a;
     }
 
-    /** Packs branch entries (the first one's separator is ignored) into pages. */
+    /**
+     * A branch page written before separators had a page prefix, whose separators share one: it is
+     * rewritten rather than copied, so it takes the compact form.
+     */
+    private static boolean uncompressed(final MemorySegment s, final long p, final int cnt) {
+      if (cnt < 2 || Pages.prefixLen(s, p) > 0) {
+        return false;
+      }
+      final long first = Pages.branchSlot(p, 0);
+      final long last = Pages.branchSlot(p, cnt - 1);
+      return (s.get(SHORT, first + 2) & 0xFFFF) > 0
+          && (s.get(SHORT, last + 2) & 0xFFFF) > 0
+          && s.get(BYTE, p + (s.get(SHORT, first) & 0xFFFF))
+              == s.get(BYTE, p + (s.get(SHORT, last) & 0xFFFF));
+    }
+
+    /**
+     * Packs branch entries (the first one's separator is ignored) into pages: as many pages as
+     * packing them full takes, with the entries spread evenly over them.
+     */
     List<Node> packBranch(final List<Node> entries) {
-      final int cap = pageSize - HDR;
-      long total = 0;
-      for (int i = 1; i < entries.size(); i++) {
-        total += BRANCH_SLOT + entries.get(i).sep.length;
+      final int n = entries.size();
+      int pages = 0;
+      for (int start = 0; start < n; pages++) {
+        start = branchEnd(entries, start, n);
       }
-      if (total <= cap) {
-        return List.of(new Node(null, writeBranch(entries, 0, entries.size())));
+      if (pages == 1) {
+        return List.of(new Node(null, writeBranch(entries, 0, n)));
       }
-      final long pages = (total + cap - 1) / cap;
-      final long target = (total + pages - 1) / pages;
-      final List<Node> out = new ArrayList<>();
+      final int per = (n + pages - 1) / pages;
+      final List<Node> out = new ArrayList<>(pages + 1);
       int start = 0;
-      long cur = 0;
-      for (int i = 1; i < entries.size(); i++) {
-        final int sz = BRANCH_SLOT + entries.get(i).sep.length;
-        if (cur > 0 && (cur + sz > cap || cur >= target)) {
-          // entry i starts the next page, its separator goes up
-          out.add(
-              new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, i)));
-          start = i;
-          cur = 0;
-          continue;
-        }
-        cur += sz;
+      while (start < n) {
+        // entry end starts the next page, its separator goes up
+        final int end = branchEnd(entries, start, Math.min(n, start + per));
+        out.add(
+            new Node(start == 0 ? null : entries.get(start).sep, writeBranch(entries, start, end)));
+        start = end;
       }
-      out.add(
-          new Node(
-              start == 0 ? null : entries.get(start).sep,
-              writeBranch(entries, start, entries.size())));
       return out;
+    }
+
+    /**
+     * End of the branch page whose leftmost child is entry start: the entries before limit that
+     * fit, with the separators' common prefix stored once.
+     */
+    private int branchEnd(final List<Node> entries, final int start, final int limit) {
+      final int cap = pageSize - HDR;
+      if (start + 1 >= limit) {
+        return limit;
+      }
+      final byte[] first = entries.get(start + 1).sep;
+      int pl = first.length;
+      long sum = 0;
+      int cnt = 0;
+      int i = start + 1;
+      for (; i < limit; i++) {
+        final byte[] sep = entries.get(i).sep;
+        final int npl = Math.min(pl, Pages.commonPrefix(first, sep));
+        final long n = cnt + 1L;
+        if (cnt > 0 && n * BRANCH_SLOT + sum + sep.length - n * npl + npl > cap) {
+          break;
+        }
+        pl = npl;
+        sum += sep.length;
+        cnt++;
+      }
+      return i;
     }
 
     long writeBranch(final List<Node> entries, final int from, final int to) {
@@ -1396,20 +1421,29 @@ public final class BTree {
       final long pid = alloc.allocate(1);
       final MemorySegment s = alloc.stage(pid, 1);
       final long p = 0;
+      final int cnt = to - from - 1;
+      // sorted separators: the first and the last share the prefix all of them share
+      final int pl =
+          cnt > 0 ? Pages.commonPrefix(entries.get(from + 1).sep, entries.get(to - 1).sep) : 0;
+      int cell = pageSize - pl;
       s.set(BYTE, p, BRANCH);
       s.set(BYTE, p + 1, (byte) 0);
-      s.set(SHORT, p + 2, (short) (to - from - 1));
-      s.set(INT, p + 4, 0);
+      s.set(SHORT, p + 2, (short) cnt);
+      s.set(SHORT, p + 4, (short) pl);
+      s.set(SHORT, p + 6, (short) (pl > 0 ? cell : 0));
       s.set(LONG, p + 8, entries.get(from).pid);
-      int cell = pageSize;
+      if (pl > 0) {
+        MemorySegment.copy(entries.get(from + 1).sep, 0, s, BYTE, p + cell, pl);
+      }
       for (int i = from + 1; i < to; i++) {
         final Node n = entries.get(i);
-        cell -= n.sep.length;
-        MemorySegment.copy(n.sep, 0, s, BYTE, p + cell, n.sep.length);
+        final int len = n.sep.length - pl;
+        cell -= len;
+        MemorySegment.copy(n.sep, pl, s, BYTE, p + cell, len);
         final long slot = Pages.branchSlot(p, i - from - 1);
         s.set(SHORT, slot, (short) cell);
-        s.set(SHORT, slot + 2, (short) n.sep.length);
-        s.set(INT, slot + 4, Pages.head(n.sep));
+        s.set(SHORT, slot + 2, (short) len);
+        s.set(INT, slot + 4, Pages.head(n.sep, pl));
         s.set(LONG, slot + 8, n.pid);
       }
       return pid;
