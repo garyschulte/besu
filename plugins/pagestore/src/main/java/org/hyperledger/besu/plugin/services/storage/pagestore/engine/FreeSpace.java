@@ -268,8 +268,9 @@ final class FreeSpace {
   /**
    * Starts a shrink to at pages: no page at or past it is handed out from here on, while the free
    * pages below it last. Keeps runs of bitmapPages free pages below it for the free-page bitmaps
-   * the checkpoints write meanwhile, which would land past the fence otherwise. Returns false, and
-   * starts nothing, if the pages below it have no room for them.
+   * the checkpoints write meanwhile, as far as there are such runs: a bitmap that finds none takes
+   * the lowest free pages past the fence that fit it. Returns false, and starts nothing, if the
+   * fence is not below the end of the file.
    */
   boolean setFence(final int at, final int bitmapPages, final int bitmapRuns) {
     liftFence();
@@ -303,8 +304,7 @@ final class FreeSpace {
     for (int k = reservedRuns.size(); k < bitmapRuns; k++) {
       final int run = freeRunBelowFence(bitmapPages);
       if (run < 0) {
-        liftFence();
-        return false;
+        break;
       }
       reusable.clear(run, run + bitmapPages);
       reusablePages -= bitmapPages;
@@ -350,9 +350,15 @@ final class FreeSpace {
 
   /** Free pages at or past the fence that wait for checkpoints or readers. */
   long pendingPastFence() {
+    return pendingFrom(fence);
+  }
+
+  /** Free pages at or past page from that wait for checkpoints or readers (fenced only). */
+  long pendingFrom(final long from) {
     if (fence == Integer.MAX_VALUE) {
       return 0;
     }
+    final long fence = Math.max(this.fence, from);
     long n = 0;
     for (final ArrayDeque<Pending> queue :
         java.util.List.of(pending, uncaptured, reservedPending)) {
@@ -369,20 +375,47 @@ final class FreeSpace {
     return n;
   }
 
+  /** Free pages past the fence from page from on. */
+  long fencedFrom(final long from) {
+    final int f = (int) Math.max(from, fence == Integer.MAX_VALUE ? nextPid : fence);
+    return f >= nextPid ? 0 : fenced.get(f, (int) nextPid).cardinality();
+  }
+
   /** Whether every page from the fence to the end of the file is free to cut. */
   boolean tailFree() {
-    return fence != Integer.MAX_VALUE && fencedPages == nextPid - fence;
+    return tailFreeFrom(fence);
+  }
+
+  /** Whether every page from cut, at or past the fence, to the end of the file is free to cut. */
+  boolean tailFreeFrom(final long cut) {
+    return fence != Integer.MAX_VALUE
+        && cut >= fence
+        && cut <= nextPid
+        && fenced.nextClearBit((int) cut) >= nextPid;
+  }
+
+  /** Cuts the file at the fence (see {@link #truncateAt}). */
+  long truncateAtFence() {
+    return truncateAt(fence);
   }
 
   /**
-   * Cuts the file at the fence, once {@link #tailFree}: no reader or meta page reaches a page past
-   * it, as each was free and done waiting. Returns the new page count.
+   * Cuts the file at page cut, at or past the fence, once {@link #tailFreeFrom}: no reader or meta
+   * page reaches a page past it, as each was free and done waiting. The free pages between the
+   * fence and the cut become reusable. Returns the new page count.
    */
-  long truncateAtFence() {
-    if (!tailFree()) {
-      throw new IllegalStateException("pages past the fence are still in use");
+  long truncateAt(final long cut) {
+    if (!tailFreeFrom(cut)) {
+      throw new IllegalStateException("pages past the cut are still in use");
     }
-    final int at = fence;
+    final int at = (int) cut;
+    final int first = fenced.nextSetBit(fence);
+    if (first >= 0 && first < at) {
+      final BitSet keep = fenced.get(0, at);
+      reusable.or(keep);
+      reusablePages += keep.cardinality();
+      lowWater = Math.min(lowWater, first);
+    }
     fenced.clear();
     fencedPages = 0;
     trimmed.clear(at, Math.max(at, trimmed.length()));

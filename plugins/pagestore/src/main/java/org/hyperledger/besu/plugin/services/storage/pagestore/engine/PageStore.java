@@ -364,6 +364,8 @@ public final class PageStore implements AutoCloseable {
   private volatile Thread shrinker;
   // the target of the shrink under way, in pages: checkpoints move pages past it below it (0: none)
   private volatile long relocateLimit;
+  // where the file is cut: past the target by a few free-page bitmaps, which may lie in between
+  private volatile long shrinkCut;
   // per tree: whether a checkpoint reads its leaves below the target for overflow runs past it
   private volatile boolean[] scanLeaves;
   // bumped when what the walk covers changes; a pass that finds every tree below the target
@@ -439,30 +441,32 @@ public final class PageStore implements AutoCloseable {
       maybeStartShrink();
       return;
     }
+    final long cut = shrinkCut;
     final long tail;
     final long fenced;
     final long pendingPast;
     final long reusable;
     final long spilled;
     synchronized (free) {
-      if (free.tailFree()) {
+      if (free.tailFreeFrom(cut)) {
         final long before = free.nextPid();
-        free.truncateAtFence();
-        file.shrinkTo(limit);
+        free.truncateAt(cut);
+        file.shrinkTo(cut);
         relocateLimit = 0;
         LOG.info(
             "shrank the page file from {} to {} GiB in {} min: moved {} pages ({} leaves read)",
             String.format("%.1f", gib(before, ps)),
-            String.format("%.1f", gib(limit, ps)),
+            String.format("%.1f", gib(cut, ps)),
             (System.nanoTime() - shrinkStarted) / 60_000_000_000L,
             relocatedPages.get(),
             relocateLeavesRead.get());
         nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
         return;
       }
-      tail = free.nextPid() - limit;
-      fenced = free.fencedPages();
-      pendingPast = free.pendingPastFence();
+      // past the cut: the pages between the target and the cut hold the free-page bitmaps
+      tail = Math.max(0, free.nextPid() - cut);
+      fenced = free.fencedFrom(cut);
+      pendingPast = free.pendingFrom(cut);
       reusable = free.reusablePages();
       spilled = free.spilledPages();
     }
@@ -476,7 +480,7 @@ public final class PageStore implements AutoCloseable {
       LOG.info(
           "shrinking the page file to {} GiB: {} GiB past it still in use, {} GiB freed and waiting"
               + " for readers, {} GiB free; moved {} pages so far, {} handed out past it",
-          String.format("%.1f", gib(limit, ps)),
+          String.format("%.1f", gib(cut, ps)),
           String.format("%.2f", gib(inUse, ps)),
           String.format("%.2f", gib(pendingPast, ps)),
           String.format("%.1f", gib(fenced, ps)),
@@ -562,16 +566,16 @@ public final class PageStore implements AutoCloseable {
       }
     }
     final long bitmapPages = ((next + 63) / 64 * 8 + ps - 1) / ps;
+    // the pages just below the cut are kept for the free-page bitmaps the checkpoints write
+    // meanwhile: a bitmap is one run of pages, and the free pages below may be too scattered for it
+    final long fenceAt = target - Math.min(target / 4, (BITMAP_RUNS + 1) * bitmapPages);
     final long toMove;
     synchronized (free) {
-      if (!free.setFence((int) target, (int) bitmapPages, BITMAP_RUNS)) {
-        LOG.info(
-            "not shrinking the page file to {} GiB: no free run below it for the free-page bitmap",
-            String.format("%.1f", gib(target, ps)));
+      if (!free.setFence((int) fenceAt, (int) bitmapPages, BITMAP_RUNS)) {
         nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
         return false;
       }
-      toMove = free.nextPid() - target - free.fencedPages() - free.pendingPastFence();
+      toMove = free.nextPid() - fenceAt - free.fencedPages() - free.pendingPastFence();
     }
     if (treeLeaves == null) {
       treeLeaves = new long[scan.length];
@@ -583,7 +587,8 @@ public final class PageStore implements AutoCloseable {
     lastShrinkLog = shrinkStarted;
     scanLeaves = scan;
     scanGen++;
-    relocateLimit = target;
+    shrinkCut = target;
+    relocateLimit = fenceAt;
     final StringBuilder scanned = new StringBuilder();
     for (int t = 0; t < scan.length; t++) {
       if (scan[t]) {
@@ -600,9 +605,9 @@ public final class PageStore implements AutoCloseable {
     return true;
   }
 
-  /** The target of the shrink under way, in pages, or 0. */
+  /** Where the shrink under way cuts the file, in pages, or 0. */
   long shrinkTarget() {
-    return relocateLimit;
+    return relocateLimit == 0 ? 0 : shrinkCut;
   }
 
   private void cancelShrink(final String why) {

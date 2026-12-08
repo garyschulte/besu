@@ -121,10 +121,19 @@ class FreeSpaceTest {
       assertThat(f.reusablePages()).isEqualTo(150);
       assertThat(f.fencedPages()).isZero();
       assertThat(f.isClean(120)).isFalse();
-      // no run below the fence fits the bitmap: no shrink starts
-      assertThat(f.setFence(500, 60, 1)).isFalse();
-      assertThat(f.fence()).isEqualTo(Integer.MAX_VALUE);
-      assertThat(f.reusablePages()).isEqualTo(150);
+      // no run below the fence fits the bitmap: it will take free pages past the fence
+      assertThat(f.setFence(500, 60, 1)).isTrue();
+      assertThat(f.reservedPages()).isZero();
+      assertThat(f.allocate(60)).isEqualTo(600);
+      // the cut may lie past the fence, with the pages in between in use
+      f.unallocate(700, 302);
+      assertThat(f.tailFreeFrom(500)).isFalse();
+      assertThat(f.tailFreeFrom(660)).isTrue();
+      assertThat(f.truncateAt(660)).isEqualTo(660);
+      // pages 500..659 are in use, so only the ones below the fence are reusable
+      assertThat(f.reusablePages()).isEqualTo(50);
+      f.unallocate(550, 10);
+      assertThat(f.reusablePages()).isEqualTo(60);
     }
   }
 
