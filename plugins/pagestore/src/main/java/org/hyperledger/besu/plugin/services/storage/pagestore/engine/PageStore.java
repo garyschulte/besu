@@ -371,6 +371,9 @@ public final class PageStore implements AutoCloseable {
   // checks in a row that find every tree below the target and no fewer pages past it in use, before
   // the leaves of one more tree are read for overflow runs
   private static final int SHRINK_STALL_CHECKS = 3;
+  // The most pages seen waiting for checkpoints and readers, while not shrinking: what the target
+  // leaves room for, so that frees waiting meanwhile do not take the free pages below it.
+  private long peakPending;
   private static final int BITMAP_RUNS = 3;
   private volatile Thread shrinker;
   // reads and commits from callers: what the shrink makes way for
@@ -382,7 +385,7 @@ public final class PageStore implements AutoCloseable {
       new java.util.concurrent.atomic.AtomicLong();
   // the target of the shrink under way, in pages: checkpoints move pages past it below it (0: none)
   private volatile long relocateLimit;
-  // where the file is cut: past the target by a few free-page bitmaps, which may lie in between
+  // where the file is cut: the target
   private volatile long shrinkCut;
   // per tree: whether a checkpoint reads its leaves below the target for overflow runs past it
   private volatile boolean[] scanLeaves;
@@ -398,6 +401,8 @@ public final class PageStore implements AutoCloseable {
       new java.util.concurrent.atomic.AtomicLong();
   private final java.util.concurrent.atomic.AtomicLong relocateLeavesRead =
       new java.util.concurrent.atomic.AtomicLong();
+  // pages of overflow runs the last pass left past the target, finding no room below it
+  private volatile long relocateStuck;
   private long shrinkStarted;
   private long nextShrinkAttempt;
   private int shrinkStalls;
@@ -538,7 +543,8 @@ public final class PageStore implements AutoCloseable {
       LOG.info(
           "shrinking the page file to {} GiB: {} GiB past it still in use, {} GiB freed and waiting"
               + " for readers, {} GiB free; moved {} pages so far in {} idle slices ({} cut short"
-              + " by reads or commits), {} handed out past it; {} reads and commits a second",
+              + " by reads or commits), {} handed out past it, {} in overflow runs waiting for room"
+              + " below it, {} GiB free below it; {} reads and commits a second",
           String.format("%.1f", gib(cut, ps)),
           String.format("%.2f", gib(inUse, ps)),
           String.format("%.2f", gib(pendingPast, ps)),
@@ -547,9 +553,16 @@ public final class PageStore implements AutoCloseable {
           relocateSlices.get(),
           relocatePreempted.get(),
           spilled,
+          relocateStuck,
+          String.format("%.1f", gib(reusable, ps)),
           rate);
     }
-    if (inUse > 0 && cleanGen == scanGen) {
+    if (inUse > 0 && cleanGen == scanGen && relocateStuck > 0) {
+      // runs of overflow pages wait for room below the target: walk again once a minute, as frees
+      // that wait for readers make room
+      shrinkStalls = 0;
+      scanGen++;
+    } else if (inUse > 0 && cleanGen == scanGen) {
       // every tree lies below the target, as far as the walk reads them, yet pages past it are in
       // use: pages handed out past it since the walk, overflow runs of a tree whose leaves are not
       // read, or pages not in a tree yet. The moves stopped with the walk; walk again, which skips
@@ -602,13 +615,22 @@ public final class PageStore implements AutoCloseable {
     final long next;
     final long live;
     final long pending;
+    final boolean settled;
     synchronized (free) {
       next = free.nextPid();
       pending = free.pendingPages();
       live = next - free.reusablePages() - pending - free.reservedPages();
+      // After the store opens, the frees waiting for readers build up until the first of them
+      // are let go: from then on they leave as they come, and their number is what the head
+      // keeps waiting. Until then a target would leave them too little room.
+      settled = free.promotedPages() > 0 || pending == 0;
+    }
+    peakPending = Math.max(peakPending, pending);
+    if (!settled) {
+      return;
     }
     final long margin = Math.max(2 * ppc, live * SHRINK_MARGIN_PERCENT / 100);
-    final long target = (live + pending + margin + ppc - 1) / ppc * ppc;
+    final long target = (live + peakPending + margin + ppc - 1) / ppc * ppc;
     final long chunksNow = (next + ppc - 1) / ppc;
     if (chunksNow - target / ppc < SHRINK_MIN_CHUNKS) {
       nextShrinkAttempt = System.nanoTime() + SHRINK_CHECK_SECONDS * 5_000_000_000L;
@@ -636,16 +658,21 @@ public final class PageStore implements AutoCloseable {
       }
     }
     final long bitmapPages = bitmapCapacity(next);
-    // the pages just below the cut are kept for the free-page bitmaps the checkpoints write
-    // meanwhile: a bitmap is one run of pages, and the free pages below may be too scattered for it
-    final long fenceAt = target - Math.min(target / 4, (BITMAP_RUNS + 1) * bitmapPages);
+    // The pages just below the cut, past the fence, are kept for what needs contiguous pages the
+    // scattered free pages below cannot give: the free-page bitmaps the checkpoints write, and
+    // runs of overflow pages. Pages there stay; only pages past the cut are moved. Without room
+    // enough, such runs land past the cut faster than the moves and the readers let them go.
+    final long zone =
+        Math.min(target / 16, Math.max((BITMAP_RUNS + 1) * bitmapPages, file.pagesPerChunk()));
+    final long fenceAt = target - zone;
     final long toMove;
     synchronized (free) {
       if (!free.setFence((int) fenceAt, (int) bitmapPages, BITMAP_RUNS)) {
         nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
         return false;
       }
-      toMove = free.nextPid() - fenceAt - free.fencedPages() - free.pendingPastFence();
+      toMove =
+          Math.max(0, free.nextPid() - target) - free.fencedFrom(target) - free.pendingFrom(target);
     }
     if (treeLeaves == null) {
       treeLeaves = new long[scan.length];
@@ -660,7 +687,7 @@ public final class PageStore implements AutoCloseable {
     scanLeaves = scan;
     scanGen++;
     shrinkCut = target;
-    relocateLimit = fenceAt;
+    relocateLimit = target;
     final StringBuilder scanned = new StringBuilder();
     for (int t = 0; t < scan.length; t++) {
       if (scan[t]) {
@@ -669,11 +696,13 @@ public final class PageStore implements AutoCloseable {
     }
     LOG.info(
         "shrinking the page file from {} to {} GiB: {} GiB in use past the target to move at up to"
-            + " {} MB/s; leaves read for overflow runs in trees [{}]",
+            + " {} MB/s, with room for {} GiB of frees waiting for readers; leaves read for"
+            + " overflow runs in trees [{}]",
         String.format("%.1f", gib(next, ps)),
         String.format("%.1f", gib(target, ps)),
         String.format("%.2f", gib(toMove, ps)),
         SHRINK_MAX_MBPS > 0 ? SHRINK_MAX_MBPS : "unlimited",
+        String.format("%.1f", gib(peakPending, ps)),
         scanned);
     return true;
   }
@@ -785,13 +814,16 @@ public final class PageStore implements AutoCloseable {
     }
     relocatedPages.addAndGet(r.moved);
     relocateLeavesRead.addAndGet(r.leavesRead);
+    relocateStuck = r.stuck;
     if (SHRINK_MAX_MBPS > 0) {
       // the pages moved and the leaves read, and the free-page bitmap the checkpoint writes
       final long pages = r.moved + r.leavesRead + lastFreelistPages;
       final long bytes = pages * config.pageSize();
       relocateNotBefore = System.nanoTime() + bytes * 1_000L / SHRINK_MAX_MBPS;
     }
-    if (all) {
+    if (all || (!r.cutShort && r.stuck > 0)) {
+      // nothing left to move but runs with no room below the target yet: the moves pause until
+      // the shrinker walks again, once frees waiting for readers may have made room
       cleanGen = gen;
     }
   }
@@ -1321,6 +1353,17 @@ public final class PageStore implements AutoCloseable {
       synchronized (free) {
         pagesSinceCheckpoint += pages;
         return extent.allocate(pages);
+      }
+    }
+
+    @Override
+    public long allocateBelow(final int pages, final long limit) {
+      synchronized (free) {
+        final long pid = free.allocateBelow(pages, limit);
+        if (pid >= 0) {
+          pagesSinceCheckpoint += pages;
+        }
+        return pid;
       }
     }
 

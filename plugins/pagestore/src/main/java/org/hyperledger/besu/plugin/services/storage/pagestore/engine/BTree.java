@@ -45,6 +45,14 @@ public final class BTree {
 
     void free(long pid, int pages);
 
+    /**
+     * Allocates n contiguous pages that end at or below limit, or returns -1 and allocates nothing:
+     * for moves, which gain nothing from pages past it.
+     */
+    default long allocateBelow(final int pages, final long limit) {
+      return allocate(pages);
+    }
+
     /** The buffer to build pages [pid, pid + pages) in; written to the file before publishing. */
     MemorySegment stage(long pid, int pages);
 
@@ -404,6 +412,10 @@ public final class BTree {
     long moved;
     long leavesRead;
     long leavesSeen;
+    // pages of overflow runs past the limit left there, as no run of free pages below it fitted
+    long stuck;
+    // whether a budget ran out, or the store got busy, before the pass was over
+    boolean cutShort;
     // whether the subtree just walked now holds no page past the limit
     private boolean lastClean;
     // asked every few pages: true stops the pass, as the store is busy
@@ -426,12 +438,14 @@ public final class BTree {
 
     boolean spent() {
       if (movePages <= 0) {
+        cutShort = true;
         return true;
       }
       if (++sinceCheck >= 32) {
         sinceCheck = 0;
         if (preempt.getAsBoolean()) {
           preempted = true;
+          cutShort = true;
           movePages = 0;
           readLeaves = 0;
           return true;
@@ -529,6 +543,7 @@ public final class BTree {
       return pid;
     }
     if (r.spent() || (!past && r.readLeaves <= 0)) {
+      r.cutShort = true;
       r.lastClean = false;
       return pid;
     }
@@ -562,18 +577,39 @@ public final class BTree {
       r.lastClean = true;
       return pid;
     }
+    // room below the limit for the runs first: a run moved past it again would only be moved
+    // again by the next pass, so one that finds no room stays where it is for now
+    final long[] tos = new long[nRuns];
+    int placed = 0;
+    for (int k = 0; k < nRuns; k++) {
+      final int info = Pages.readInfo(s, infoAt(s, 0, runs[k]));
+      tos[k] = alloc.allocateBelow(pagesOf(info), r.limit);
+      if (tos[k] < 0) {
+        r.stuck += pagesOf(info);
+      } else {
+        placed++;
+      }
+    }
+    if (!past && placed == 0) {
+      r.lastClean = false;
+      return pid;
+    }
     alloc.safePoint();
     final long out = alloc.allocate(1);
     final MemorySegment d = alloc.stage(out, 1);
     MemorySegment.copy(s, 0, d, 0, pageSize);
     boolean clean = out < r.limit;
     for (int k = 0; k < nRuns; k++) {
+      if (tos[k] < 0) {
+        clean = false;
+        continue;
+      }
       final long vi = infoAt(s, 0, runs[k]);
       final int info = Pages.readInfo(s, vi);
       final long at = vi + Pages.infoSize(info);
       final long first = s.get(LONG, at);
       final int pages = pagesOf(info);
-      final long to = alloc.allocate(pages);
+      final long to = tos[k];
       final MemorySegment run = alloc.stage(to, pages);
       for (int j = 0; j < pages; j++) {
         MemorySegment.copy(

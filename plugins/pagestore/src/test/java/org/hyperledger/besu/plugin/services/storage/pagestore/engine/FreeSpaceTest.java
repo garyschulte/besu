@@ -108,6 +108,29 @@ class FreeSpaceTest {
   }
 
   @Test
+  void movesTakeOnlyPagesBelowTheLimitAndNeverGrowTheFile() {
+    try (PageFile file = new PageFile(dir.resolve("p"), 4096)) {
+      final FreeSpace f = new FreeSpace(file, 2);
+      f.allocateFresh(1000); // pages 2..1001
+      f.unallocate(100, 4);
+      f.unallocate(520, 20);
+      f.unallocate(800, 50);
+      assertThat(f.setFence(500, 1, 0)).isTrue();
+      // below the fence first, then past it up to the limit
+      assertThat(f.allocateBelow(4, 600)).isEqualTo(100);
+      assertThat(f.allocateBelow(10, 600)).isEqualTo(520);
+      // past the limit, or nowhere: nothing is taken, and the file does not grow
+      assertThat(f.allocateBelow(30, 600)).isEqualTo(-1);
+      assertThat(f.allocateBelow(60, 2000)).isEqualTo(-1);
+      assertThat(f.nextPid()).isEqualTo(1002);
+      assertThat(f.fencedPages()).isEqualTo(60);
+      assertThat(f.spilledPages()).isEqualTo(10);
+      // ordinary writers still take what fits past the fence
+      assertThat(f.allocate(30)).isEqualTo(800);
+    }
+  }
+
+  @Test
   void liftedFenceMakesThePagesPastItReusableAgain() {
     try (PageFile file = new PageFile(dir.resolve("p"), 4096)) {
       final FreeSpace f = new FreeSpace(file, 2);

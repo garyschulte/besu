@@ -73,6 +73,9 @@ final class FreeSpace {
   // pages allocated since the last checkpoint capture
   private BitSet bornSinceCapture = new BitSet();
   private long pendingPages;
+  // pages freed by commits that have since become reusable, having waited for checkpoints and
+  // readers: once there are some, frees leave the wait as they come in
+  private long promotedPages;
   private long nextPid;
   private final PageFile file;
 
@@ -106,8 +109,48 @@ final class FreeSpace {
     return pendingPages;
   }
 
+  /** Pages freed by commits that have become reusable since the store opened. */
+  long promotedPages() {
+    return promotedPages;
+  }
+
   /** Allocates n contiguous pages, the lowest free ones first. */
   long allocate(final int n) {
+    final long r = allocateReusable(n);
+    if (r >= 0) {
+      return r;
+    }
+    if (fence != Integer.MAX_VALUE) {
+      final long at = allocateFenced(n);
+      if (at >= 0) {
+        return at;
+      }
+    }
+    return allocateFresh(n);
+  }
+
+  /**
+   * Allocates n contiguous pages that end at or below limit, from the reusable pages or the free
+   * ones past the fence, or returns -1: never at the end of the file.
+   */
+  long allocateBelow(final int n, final long limit) {
+    final long r = allocateReusable(n);
+    if (r >= 0 || fence == Integer.MAX_VALUE) {
+      return r;
+    }
+    final long at = allocateFenced(n);
+    if (at >= 0 && at + n > limit) {
+      fenced.set((int) at, (int) at + n);
+      fencedPages += n;
+      spilled -= n;
+      bornSinceCapture.clear((int) at, (int) at + n);
+      return -1;
+    }
+    return at;
+  }
+
+  /** Allocates n contiguous reusable pages, the lowest first, or returns -1. */
+  private long allocateReusable(final int n) {
     if (reusablePages >= n) {
       if (n == 1) {
         final int i = reusable.nextSetBit(lowWater == Integer.MAX_VALUE ? 0 : lowWater);
@@ -132,13 +175,7 @@ final class FreeSpace {
         }
       }
     }
-    if (fence != Integer.MAX_VALUE) {
-      final long at = allocateFenced(n);
-      if (at >= 0) {
-        return at;
-      }
-    }
-    return allocateFresh(n);
+    return -1;
   }
 
   /**
@@ -573,6 +610,9 @@ final class FreeSpace {
       }
       queue.pollFirst();
       pendingPages -= p.pages;
+      if (!p.reserved) {
+        promotedPages += p.pages;
+      }
       for (int i = 0; i < p.size; i++) {
         final int s = (int) p.starts[i];
         if (p.reserved && s + p.lengths[i] <= fence) {
