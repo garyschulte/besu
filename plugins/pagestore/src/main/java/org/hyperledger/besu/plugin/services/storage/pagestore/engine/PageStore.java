@@ -355,13 +355,27 @@ public final class PageStore implements AutoCloseable {
   private static final int SHRINK_MIN_CHUNKS = Integer.getInteger("pagestore.shrinkMinChunks", 4);
   private static final int SHRINK_MARGIN_PERCENT =
       Integer.getInteger("pagestore.shrinkMarginPercent", 5);
-  private static final long SHRINK_MOVE_PAGES = Long.getLong("pagestore.shrinkMovePages", 32768);
+  private static final long SHRINK_MOVE_PAGES = Long.getLong("pagestore.shrinkMovePages", 8192);
+  // The moves run only while the store is idle, in checkpoints of their own: one starts after
+  // SHRINK_IDLE_MILLIS with at most SHRINK_IDLE_OPS reads and commits, and stops moving once
+  // SHRINK_BUSY_OPS more come in, so that block processing, building and sync go first.
+  private static final long SHRINK_IDLE_MILLIS = Long.getLong("pagestore.shrinkIdleMillis", 1000);
+  private static final long SHRINK_IDLE_OPS = Long.getLong("pagestore.shrinkIdleOps", 16);
+  private static final long SHRINK_BUSY_OPS = Long.getLong("pagestore.shrinkBusyOps", 16);
+  private static final long SHRINK_POLL_MILLIS = 100;
   private static final long SHRINK_READ_LEAVES = Long.getLong("pagestore.shrinkReadLeaves", 16384);
   // checks in a row that find every tree below the target and pages past it still in use, before
   // the leaves of one more tree are read for overflow runs
   private static final int SHRINK_STALL_CHECKS = 3;
   private static final int BITMAP_RUNS = 3;
   private volatile Thread shrinker;
+  // reads and commits from callers: what the shrink makes way for
+  private final java.util.concurrent.atomic.LongAdder foregroundOps =
+      new java.util.concurrent.atomic.LongAdder();
+  private final java.util.concurrent.atomic.AtomicLong relocateSlices =
+      new java.util.concurrent.atomic.AtomicLong();
+  private final java.util.concurrent.atomic.AtomicLong relocatePreempted =
+      new java.util.concurrent.atomic.AtomicLong();
   // the target of the shrink under way, in pages: checkpoints move pages past it below it (0: none)
   private volatile long relocateLimit;
   // where the file is cut: past the target by a few free-page bitmaps, which may lie in between
@@ -401,9 +415,26 @@ public final class PageStore implements AutoCloseable {
             () -> {
               try {
                 Thread.sleep(60_000);
+                long nextCheck = System.nanoTime();
+                long quietSince = System.nanoTime();
+                long opsAt = foregroundOps.sum();
                 while (!closed.get()) {
-                  shrinkStep();
-                  Thread.sleep(SHRINK_CHECK_SECONDS * 1000);
+                  final long now = System.nanoTime();
+                  if (now - nextCheck >= 0) {
+                    shrinkStep();
+                    nextCheck = now + SHRINK_CHECK_SECONDS * 1_000_000_000L;
+                  }
+                  final long ops = foregroundOps.sum();
+                  if (ops - opsAt > SHRINK_IDLE_OPS) {
+                    quietSince = now;
+                    opsAt = ops;
+                  } else if (relocateLimit > 0
+                      && now - quietSince >= SHRINK_IDLE_MILLIS * 1_000_000L) {
+                    relocateSlice();
+                    quietSince = System.nanoTime();
+                    opsAt = foregroundOps.sum();
+                  }
+                  Thread.sleep(SHRINK_POLL_MILLIS);
                 }
               } catch (final InterruptedException e) {
                 // closing
@@ -479,12 +510,15 @@ public final class PageStore implements AutoCloseable {
       lastShrinkLog = System.nanoTime();
       LOG.info(
           "shrinking the page file to {} GiB: {} GiB past it still in use, {} GiB freed and waiting"
-              + " for readers, {} GiB free; moved {} pages so far, {} handed out past it",
+              + " for readers, {} GiB free; moved {} pages so far in {} idle slices ({} cut short"
+              + " by reads or commits), {} handed out past it",
           String.format("%.1f", gib(cut, ps)),
           String.format("%.2f", gib(inUse, ps)),
           String.format("%.2f", gib(pendingPast, ps)),
           String.format("%.1f", gib(fenced, ps)),
           relocatedPages.get(),
+          relocateSlices.get(),
+          relocatePreempted.get(),
           spilled);
     }
     if (inUse > 0 && cleanGen == scanGen) {
@@ -605,6 +639,11 @@ public final class PageStore implements AutoCloseable {
     return true;
   }
 
+  /** Shrink checkpoints cut short by reads or commits. */
+  long relocatePreemptedCount() {
+    return relocatePreempted.get();
+  }
+
   /** Where the shrink under way cuts the file, in pages, or 0. */
   long shrinkTarget() {
     return relocateLimit == 0 ? 0 : shrinkCut;
@@ -617,6 +656,37 @@ public final class PageStore implements AutoCloseable {
     relocateLimit = 0;
     nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
     LOG.info("gave up shrinking the page file for now: {}", why);
+  }
+
+  /**
+   * Starts a checkpoint that moves pages for the shrink, unless a checkpoint is applying or a
+   * commit holds the write lock: the store was idle, so it carries few commits if any.
+   */
+  private void relocateSlice() {
+    if (closed.get() || !writeLock.tryLock()) {
+      return;
+    }
+    try {
+      if (closed.get() || (inflight != null && !inflight.isDone())) {
+        return;
+      }
+      awaitApplied();
+      startCheckpoint(true);
+    } finally {
+      writeLock.unlock();
+    }
+  }
+
+  /** Makes everything committed so far durable, moving pages for the shrink. For tests. */
+  void checkpointSyncRelocating() {
+    writeLock.lock();
+    try {
+      awaitInflight();
+      startCheckpoint(true);
+      awaitInflight();
+    } finally {
+      writeLock.unlock();
+    }
   }
 
   /**
@@ -645,6 +715,8 @@ public final class PageStore implements AutoCloseable {
                 free.markClean(pid);
               }
             });
+    final long opsAtStart = foregroundOps.sum();
+    r.preempt = () -> foregroundOps.sum() - opsAtStart > SHRINK_BUSY_OPS;
     boolean all = true;
     final int n = roots.length;
     for (int k = 0; k < n; k++) {
@@ -656,6 +728,10 @@ public final class PageStore implements AutoCloseable {
       treeLeaves[t] = Math.max(treeLeaves[t], r.leavesSeen - seen);
     }
     relocateFrom = (relocateFrom + 1) % n;
+    relocateSlices.incrementAndGet();
+    if (r.preempted) {
+      relocatePreempted.incrementAndGet();
+    }
     relocatedPages.addAndGet(r.moved);
     relocateLeavesRead.addAndGet(r.leavesRead);
     if (all) {
@@ -956,6 +1032,7 @@ public final class PageStore implements AutoCloseable {
   // =====================================================================================
 
   public byte[] get(final int tree, final byte[] key) {
+    foregroundOps.increment();
     if (ruledOut(tree, key)) {
       return null;
     }
@@ -968,6 +1045,7 @@ public final class PageStore implements AutoCloseable {
   }
 
   public boolean contains(final int tree, final byte[] key) {
+    foregroundOps.increment();
     if (ruledOut(tree, key)) {
       return false;
     }
@@ -1003,6 +1081,7 @@ public final class PageStore implements AutoCloseable {
   }
 
   public byte[][] multiGet(final int tree, final List<byte[]> keys) {
+    foregroundOps.add(keys.size());
     final byte[][] out = new byte[keys.size()][];
     final Roots r = readers.enterShort(currentSupplier);
     try {
@@ -1034,14 +1113,17 @@ public final class PageStore implements AutoCloseable {
     }
 
     public byte[] get(final int tree, final byte[] key) {
+      foregroundOps.increment();
       return ruledOut(tree, key) ? null : counted(tree, read(roots, tree, key));
     }
 
     public boolean contains(final int tree, final byte[] key) {
+      foregroundOps.increment();
       return !ruledOut(tree, key) && counted(tree, has(roots, tree, key));
     }
 
     public KeyCursor cursor(final int tree) {
+      foregroundOps.increment();
       final Cursor c = new Cursor(btree, roots.roots[tree], encoded[tree]);
       if (!roots.hasPending(tree)) {
         return c;
@@ -1285,6 +1367,7 @@ public final class PageStore implements AutoCloseable {
   }
 
   private void applyBatch(final Batch batch) {
+    foregroundOps.increment();
     final int n = batch.trees();
     int used = 0;
     final int[] trees = new int[n];
@@ -1945,6 +2028,11 @@ public final class PageStore implements AutoCloseable {
    * new roots are published, then the pages are forced and the meta page written.
    */
   private void startCheckpoint() {
+    startCheckpoint(false);
+  }
+
+  /** As {@link #startCheckpoint()}; with relocate, it also moves pages for the shrink. */
+  private void startCheckpoint(final boolean relocate) {
     final long walSeq = wal.seq() + 1;
     wal.open(walSeq);
     final Roots frozen;
@@ -1968,7 +2056,7 @@ public final class PageStore implements AutoCloseable {
         checkpointer.submit(
             () -> {
               try {
-                applyAndCheckpoint(frozen, frozenBytes, walSeq, previous, made);
+                applyAndCheckpoint(frozen, frozenBytes, walSeq, previous, made, relocate);
               } catch (final Throwable e) {
                 made.completeExceptionally(e);
                 throw e;
@@ -2089,7 +2177,8 @@ public final class PageStore implements AutoCloseable {
       final long frozenBytes,
       final long walSeq,
       final java.util.concurrent.CompletableFuture<Void> previous,
-      final java.util.concurrent.CompletableFuture<Void> made) {
+      final java.util.concurrent.CompletableFuture<Void> made,
+      final boolean relocate) {
     final long t0 = System.nanoTime();
     // apply the frozen commits; nothing reachable points at the new pages until the publish
     final long[] roots = frozen.roots.clone();
@@ -2111,7 +2200,7 @@ public final class PageStore implements AutoCloseable {
         }
       }
       final long limit = relocateLimit;
-      if (limit > 0 && bulkLoadsOpen.get() == 0) {
+      if (relocate && limit > 0 && bulkLoadsOpen.get() == 0) {
         // the walk reads the pages the apply wrote
         applyStaging.flush();
         relocateStep(roots, limit, alloc);

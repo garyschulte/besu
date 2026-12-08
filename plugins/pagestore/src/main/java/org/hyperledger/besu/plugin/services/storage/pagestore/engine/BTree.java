@@ -406,6 +406,10 @@ public final class BTree {
     long leavesSeen;
     // whether the subtree just walked now holds no page past the limit
     private boolean lastClean;
+    // asked every few pages: true stops the pass, as the store is busy
+    java.util.function.BooleanSupplier preempt = () -> false;
+    boolean preempted;
+    private int sinceCheck;
 
     Relocation(
         final long limit,
@@ -421,7 +425,19 @@ public final class BTree {
     }
 
     boolean spent() {
-      return movePages <= 0;
+      if (movePages <= 0) {
+        return true;
+      }
+      if (++sinceCheck >= 32) {
+        sinceCheck = 0;
+        if (preempt.getAsBoolean()) {
+          preempted = true;
+          movePages = 0;
+          readLeaves = 0;
+          return true;
+        }
+      }
+      return false;
     }
   }
 
@@ -512,7 +528,7 @@ public final class BTree {
       r.lastClean = true;
       return pid;
     }
-    if (past ? r.spent() : r.readLeaves <= 0) {
+    if (r.spent() || (!past && r.readLeaves <= 0)) {
       r.lastClean = false;
       return pid;
     }

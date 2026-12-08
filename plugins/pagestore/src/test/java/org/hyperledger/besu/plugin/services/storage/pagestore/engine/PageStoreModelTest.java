@@ -968,7 +968,7 @@ class PageStoreModelTest {
       final Batch b = new Batch(TREES.size());
       b.put(1, new byte[] {(byte) checks}, new byte[] {1});
       store.commit(b);
-      store.checkpointSync();
+      store.checkpointSyncRelocating();
       if (checks == 20) {
         // the pages the pinned reader reaches are not cut while it is open
         assertThat(store.shrinkTarget()).isEqualTo(target);
@@ -1007,5 +1007,69 @@ class PageStoreModelTest {
       n++;
     }
     assertThat(n).isEqualTo(m.size());
+  }
+
+  @Test
+  void readsAndCommitsPreemptTheShrink() throws Exception {
+    final PageStore store = open(4096);
+    final Random r = new Random(5);
+    final List<byte[]> keep = new ArrayList<>();
+    for (int phase = 0; phase < 2; phase++) {
+      final Batch b = new Batch(TREES.size());
+      for (int i = 0; i < 20000; i++) {
+        final byte[] k = new byte[32];
+        r.nextBytes(k);
+        b.put(0, k, new byte[64]);
+        if (phase == 1) {
+          keep.add(k);
+        } else if (i % 2 == 0) {
+          keep.add(null);
+          keep.add(k);
+        }
+      }
+      store.commit(b);
+      store.checkpointSync();
+    }
+    final Batch del = new Batch(TREES.size());
+    for (int i = 0; i + 1 < keep.size(); i++) {
+      if (keep.get(i) == null) {
+        del.delete(0, keep.get(i + 1));
+      }
+    }
+    store.commit(del);
+    for (int i = 0; i < 3; i++) {
+      store.checkpointSync();
+    }
+    final long used = store.pageCount() - store.reusablePageCount();
+    assertThat(store.startShrink(used + used / 10)).isTrue();
+    // a busy reader: each shrink checkpoint stops early
+    final java.util.concurrent.atomic.AtomicBoolean stop =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    final byte[] probe = keep.get(keep.size() - 1);
+    final Thread reader =
+        new Thread(
+            () -> {
+              while (!stop.get()) {
+                store.get(0, probe);
+              }
+            });
+    reader.start();
+    try {
+      for (int i = 0; i < 5; i++) {
+        store.checkpointSyncRelocating();
+      }
+    } finally {
+      stop.set(true);
+      reader.join();
+    }
+    assertThat(store.relocatePreemptedCount()).isGreaterThanOrEqualTo(4);
+    // idle again: the shrink goes on to the end
+    for (int i = 0; i < 200 && store.shrinkTarget() != 0; i++) {
+      store.checkpointSyncRelocating();
+      store.shrinkStep();
+    }
+    assertThat(store.shrinkTarget()).isZero();
+    assertThat(store.get(0, probe)).isNotNull();
+    store.close();
   }
 }
