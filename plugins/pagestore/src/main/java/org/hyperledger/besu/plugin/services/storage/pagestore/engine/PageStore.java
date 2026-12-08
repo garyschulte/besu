@@ -392,6 +392,10 @@ public final class PageStore implements AutoCloseable {
   // The most pages seen waiting for checkpoints and readers, while not shrinking: what the target
   // leaves room for, so that frees waiting meanwhile do not take the free pages below it.
   private long peakPending;
+  // when the frees waiting last set a new high (0: not looked at yet)
+  private long peakPendingAt;
+  private static final long SHRINK_SETTLE_MINUTES =
+      Long.getLong("pagestore.shrinkSettleMinutes", 15);
   private static final int BITMAP_RUNS = 3;
   private volatile Thread shrinker;
   // reads and commits from callers: what the shrink makes way for
@@ -510,6 +514,9 @@ public final class PageStore implements AutoCloseable {
       if (relocateLimit > 0) {
         cancelShrink("a bulk load started");
       }
+      // what waits for readers during a load says nothing about the head: look again after it
+      peakPending = 0;
+      peakPendingAt = 0;
       return;
     }
     final long limit = relocateLimit;
@@ -625,26 +632,27 @@ public final class PageStore implements AutoCloseable {
   }
 
   private void maybeStartShrink() {
-    if (System.nanoTime() - nextShrinkAttempt < 0) {
-      return;
-    }
     final int ps = config.pageSize();
     final long ppc = file.pagesPerChunk();
     final long next;
     final long live;
     final long pending;
-    final boolean settled;
     synchronized (free) {
       next = free.nextPid();
       pending = free.pendingPages();
       live = next - free.reusablePages() - pending - free.reservedPages();
-      // After the store opens, the frees waiting for readers build up until the first of them
-      // are let go: from then on they leave as they come, and their number is what the head
-      // keeps waiting. Until then a target would leave them too little room.
-      settled = free.promotedPages() > 0 || pending == 0;
     }
-    peakPending = Math.max(peakPending, pending);
-    if (!settled) {
+    // After the store opens or a sync ends, the frees waiting for readers build up for as long as
+    // readers keep versions (some hundred blocks with Besu), and only then level off: a target
+    // sized before that leaves them too little room. They have levelled off once their number has
+    // set no new high, by more than a fiftieth, for SHRINK_SETTLE_MINUTES.
+    final long now = System.nanoTime();
+    if (pending > peakPending + peakPending / 50 || peakPendingAt == 0) {
+      peakPending = Math.max(peakPending, pending);
+      peakPendingAt = now;
+    }
+    if (now - peakPendingAt < SHRINK_SETTLE_MINUTES * 60_000_000_000L
+        || now - nextShrinkAttempt < 0) {
       return;
     }
     final long margin = Math.max(2 * ppc, live * SHRINK_MARGIN_PERCENT / 100);
