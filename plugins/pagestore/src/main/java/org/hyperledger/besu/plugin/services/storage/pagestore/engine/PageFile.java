@@ -250,17 +250,25 @@ public final class PageFile implements AutoCloseable {
     }
   }
 
-  // madvise advice for the mappings, from -Dpagestore.madvise=random|normal (default: none given)
-  private static final int ADVICE =
-      switch (System.getProperty("pagestore.madvise", "")) {
-        case "random" -> 1; // MADV_RANDOM on both macOS and Linux
-        case "normal" -> 0;
+  // madvise advice for the mappings, from -Dpagestore.madvise=auto|random|normal|none. The pages
+  // of a store at the head lie where copy-on-write put them, so the pages next to one a reader
+  // misses are unrelated: reading them ahead costs disk reads and fills the page cache with them.
+  // auto (the default) turns read-ahead off, except while a bulk load is open, when trees are
+  // written and scanned in key order; random and normal fix it, none leaves the kernel's default.
+  private static final String ADVICE_MODE = System.getProperty("pagestore.madvise", "auto");
+  private static final int MADV_NORMAL = 0;
+  private static final int MADV_RANDOM = 1; // on both macOS and Linux
+  private static final java.lang.invoke.MethodHandle MADVISE = madviseHandle();
+  // the advice given to the mappings now, or -1 for none
+  private volatile int advice =
+      switch (ADVICE_MODE) {
+        case "auto", "random" -> MADV_RANDOM;
+        case "normal" -> MADV_NORMAL;
         default -> -1;
       };
-  private static final java.lang.invoke.MethodHandle MADVISE = madviseHandle();
 
   private static java.lang.invoke.MethodHandle madviseHandle() {
-    if (ADVICE < 0) {
+    if (!java.util.Set.of("auto", "random", "normal").contains(ADVICE_MODE)) {
       return null;
     }
     final java.lang.foreign.Linker linker = java.lang.foreign.Linker.nativeLinker();
@@ -279,12 +287,81 @@ public final class PageFile implements AutoCloseable {
         .orElse(null);
   }
 
-  private static void advise(final MemorySegment m) {
-    if (MADVISE == null) {
+  /**
+   * Turns read-ahead through the mappings on, for work that reads pages in file order, or off
+   * again. Only with -Dpagestore.madvise=auto.
+   */
+  public synchronized void readAhead(final boolean on) {
+    if (!"auto".equals(ADVICE_MODE) || MADVISE == null) {
+      return;
+    }
+    final int wanted = on ? MADV_NORMAL : MADV_RANDOM;
+    if (wanted != advice) {
+      advice = wanted;
+      for (final MemorySegment m : chunks) {
+        advise(m);
+      }
+    }
+  }
+
+  // posix_fadvise(fd, offset, len, advice): absent on macOS, where freed pages stay cached
+  private static final java.lang.invoke.MethodHandle FADVISE =
+      java.lang.foreign.Linker.nativeLinker()
+          .defaultLookup()
+          .find("posix_fadvise")
+          .map(
+              f ->
+                  java.lang.foreign.Linker.nativeLinker()
+                      .downcallHandle(
+                          f,
+                          java.lang.foreign.FunctionDescriptor.of(
+                              java.lang.foreign.ValueLayout.JAVA_INT,
+                              java.lang.foreign.ValueLayout.JAVA_INT,
+                              java.lang.foreign.ValueLayout.JAVA_LONG,
+                              java.lang.foreign.ValueLayout.JAVA_LONG,
+                              java.lang.foreign.ValueLayout.JAVA_INT)))
+          .orElse(null);
+  private static final int POSIX_FADV_DONTNEED = 4;
+
+  /**
+   * Tells the kernel that pages [pid, pid + pages) need not stay in its page cache: pages no
+   * current tree refers to, which would otherwise take the place of pages in use there until they
+   * age out. A reader of an older version that still wants one reads it from the disk again. Pages
+   * mapped into the process stay; leaves and overflow pages are read with pread and are not.
+   */
+  public void dropFromCache(final long pid, final long pages) {
+    if (FADVISE == null) {
+      return;
+    }
+    final int[] f = fds;
+    long at = pid;
+    long left = pages;
+    try {
+      while (left > 0) {
+        final int chunk = (int) (at >>> chunkShift);
+        if (chunk >= f.length) {
+          return;
+        }
+        final long inChunk = Math.min(left, pagesPerChunk() - (at & pageInChunkMask));
+        final int ignored =
+            (int)
+                FADVISE.invokeExact(
+                    f[chunk], offset(at), inChunk << pageShift, POSIX_FADV_DONTNEED);
+        at += inChunk;
+        left -= inChunk;
+      }
+    } catch (final Throwable t) {
+      // advice only
+    }
+  }
+
+  private void advise(final MemorySegment m) {
+    final int advice = this.advice;
+    if (MADVISE == null || advice < 0 || m == null) {
       return;
     }
     try {
-      final int rc = (int) MADVISE.invokeExact(m, m.byteSize(), ADVICE);
+      final int rc = (int) MADVISE.invokeExact(m, m.byteSize(), advice);
       if (rc != 0) {
         System.err.println("pagestore: madvise failed: " + rc);
       }

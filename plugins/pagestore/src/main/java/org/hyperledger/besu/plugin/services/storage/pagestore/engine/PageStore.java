@@ -1462,6 +1462,52 @@ public final class PageStore implements AutoCloseable {
     }
   }
 
+  // a bulk load writes and scans trees in key order, where read-ahead pays; at the head it does not
+  private void bulkLoadOpened() {
+    if (bulkLoadsOpen.incrementAndGet() == 1) {
+      file.readAhead(true);
+    }
+  }
+
+  private void bulkLoadClosed() {
+    if (bulkLoadsOpen.decrementAndGet() == 0) {
+      file.readAhead(false);
+    }
+  }
+
+  // whether the pages a checkpoint frees are dropped from the kernel's page cache
+  private static final boolean DROP_FREED =
+      !"false".equals(System.getProperty("pagestore.dropFreed"));
+
+  /** Drops the pages freed by a checkpoint from the page cache, run by run. */
+  private void dropFreed(final Frees frees) {
+    final long[] pids = new long[frees.n];
+    int n = 0;
+    for (int i = 0; i < frees.n; i++) {
+      if (!BlobLog.isBlob(frees.pids[i])) {
+        // the count fits below: a run of pages is far shorter than 2^20
+        pids[n++] = frees.pids[i] << 20 | frees.counts[i];
+      }
+    }
+    Arrays.sort(pids, 0, n);
+    long start = -1;
+    long end = -1;
+    for (int i = 0; i < n; i++) {
+      final long pid = pids[i] >>> 20;
+      final long count = pids[i] & 0xFFFFF;
+      if (pid != end) {
+        if (end > start) {
+          file.dropFromCache(start, end - start);
+        }
+        start = pid;
+      }
+      end = pid + count;
+    }
+    if (end > start) {
+      file.dropFromCache(start, end - start);
+    }
+  }
+
   /** Frees pages, or a value in the blob log, at the current epoch. Under the free lock. */
   private void freeAt(final long pid, final int count, final long version) {
     if (BlobLog.isBlob(pid)) {
@@ -1790,7 +1836,7 @@ public final class PageStore implements AutoCloseable {
         if (!open[t]) {
           open[t] = true;
           bulkLoads.incrementAndGet(t);
-          bulkLoadsOpen.incrementAndGet();
+          bulkLoadOpened();
         }
       }
     }
@@ -1802,7 +1848,7 @@ public final class PageStore implements AutoCloseable {
       }
       open[tree] = false;
       bulkLoads.decrementAndGet(tree);
-      bulkLoadsOpen.decrementAndGet();
+      bulkLoadClosed();
     }
 
     /** Ends the load of every tree, then makes everything committed so far durable. */
@@ -1814,7 +1860,7 @@ public final class PageStore implements AutoCloseable {
           if (open[t]) {
             open[t] = false;
             bulkLoads.decrementAndGet(t);
-            bulkLoadsOpen.decrementAndGet();
+            bulkLoadClosed();
             any = true;
           }
         }
@@ -2498,6 +2544,10 @@ public final class PageStore implements AutoCloseable {
                 (System.nanoTime() - t4) / 1_000_000);
             synchronized (free) {
               completed++;
+            }
+            if (DROP_FREED) {
+              // the trees this checkpoint replaced them in are durable now
+              dropFreed(frees);
             }
             // the older meta page still refers to its WAL files
             wal.deleteBefore(olderMetaWalSeq);
