@@ -360,6 +360,11 @@ public final class PageStore implements AutoCloseable {
   // each move the next waits until its bytes have drained at this rate, so that the moves leave
   // most of the disk to block processing even when the store looks idle (0: no cap).
   private static final long SHRINK_MAX_MBPS = Long.getLong("pagestore.shrinkMaxMBps", 16);
+  // The leaves a move may read a second, looking for overflow runs: single random reads, which a
+  // volume limits by their number rather than their bytes, and which block processing needs. The
+  // reads are spread evenly at this rate, not made in a burst (0: no limit).
+  private static final long SHRINK_MAX_READS =
+      Long.getLong("pagestore.shrinkMaxReadsPerSecond", 400);
   // The moves run only while the store is not busy, in checkpoints of their own. Busy is a rate:
   // more than SHRINK_BUSY_OPS reads and commits within SHRINK_WINDOW_MILLIS, as block processing,
   // building or sync do, while a trickle (a transaction pool checking accounts, RPC) is not. A
@@ -784,8 +789,25 @@ public final class PageStore implements AutoCloseable {
               }
             });
     final long[] window = {System.nanoTime(), foregroundOps.sum()};
+    final long[] paced = {System.nanoTime(), 0};
     r.preempt =
         () -> {
+          if (SHRINK_MAX_READS > 0) {
+            // asked every few pages: wait until the leaves read since are due at the rate
+            final long due =
+                paced[0] + (r.leavesRead - paced[1]) * 1_000_000_000L / SHRINK_MAX_READS;
+            final long wait = due - System.nanoTime();
+            if (wait > 0) {
+              try {
+                Thread.sleep(wait / 1_000_000L, (int) (wait % 1_000_000L));
+              } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return true;
+              }
+            }
+            paced[0] = System.nanoTime();
+            paced[1] = r.leavesRead;
+          }
           final long ops = foregroundOps.sum();
           if (ops - window[1] > SHRINK_BUSY_OPS) {
             return true;
@@ -816,8 +838,9 @@ public final class PageStore implements AutoCloseable {
     relocateLeavesRead.addAndGet(r.leavesRead);
     relocateStuck = r.stuck;
     if (SHRINK_MAX_MBPS > 0) {
-      // the pages moved and the leaves read, and the free-page bitmap the checkpoint writes
-      final long pages = r.moved + r.leavesRead + lastFreelistPages;
+      // the pages moved and the free-page bitmap the checkpoint writes; the leaves read were
+      // paced as they were read
+      final long pages = r.moved + (SHRINK_MAX_READS > 0 ? 0 : r.leavesRead) + lastFreelistPages;
       final long bytes = pages * config.pageSize();
       relocateNotBefore = System.nanoTime() + bytes * 1_000L / SHRINK_MAX_MBPS;
     }
