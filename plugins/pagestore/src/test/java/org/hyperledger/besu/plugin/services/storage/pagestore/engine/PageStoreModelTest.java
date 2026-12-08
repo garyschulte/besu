@@ -917,4 +917,95 @@ class PageStoreModelTest {
     assertThat(PageStore.parseCount("1200M")).isEqualTo(1_200_000_000L);
     assertThat(PageStore.parseCount(" 2G ")).isEqualTo(2_000_000_000L);
   }
+
+  @Test
+  void fileShrinksByMovingPagesBelowTheFreedSpace() throws Exception {
+    PageStore store = open(4096);
+    final Random r = new Random(3);
+    final TreeMap<Key, byte[]> model0 = new TreeMap<>();
+    final TreeMap<Key, byte[]> model2 = new TreeMap<>();
+    // old entries first, so that the new ones, kept, lie at the end of the file
+    final List<byte[]> old = new ArrayList<>();
+    for (int phase = 0; phase < 2; phase++) {
+      for (int round = 0; round < 4; round++) {
+        final Batch b = new Batch(TREES.size());
+        for (int i = 0; i < 4000; i++) {
+          final byte[] k = new byte[32];
+          r.nextBytes(k);
+          // some values go to overflow pages
+          final byte[] v = new byte[i % 25 == 0 ? 5000 + r.nextInt(9000) : 40 + r.nextInt(60)];
+          r.nextBytes(v);
+          final int tree = i % 3 == 0 ? 2 : 0;
+          b.put(tree, k, v);
+          if (phase == 0) {
+            old.add(k);
+            old.add(new byte[] {(byte) tree});
+          } else {
+            (tree == 0 ? model0 : model2).put(new Key(k), v);
+          }
+        }
+        store.commit(b);
+        store.checkpointSync();
+      }
+    }
+    final Batch del = new Batch(TREES.size());
+    for (int i = 0; i < old.size(); i += 2) {
+      del.delete(old.get(i + 1)[0], old.get(i));
+    }
+    store.commit(del);
+    for (int i = 0; i < 3; i++) {
+      store.checkpointSync();
+    }
+    final long before = store.pageCount();
+    final long free = store.reusablePageCount();
+    final long target = before - free + Math.max(64, (before - free) / 10);
+    assertThat(target).isLessThan(before * 3 / 4);
+    // a reader of the version before the shrink keeps its pages until it closes
+    final PageStore.View pinned = store.view();
+    assertThat(store.startShrink(target)).isTrue();
+    int checks = 0;
+    for (; checks < 400 && store.shrinkTarget() != 0; checks++) {
+      final Batch b = new Batch(TREES.size());
+      b.put(1, new byte[] {(byte) checks}, new byte[] {1});
+      store.commit(b);
+      store.checkpointSync();
+      if (checks == 20) {
+        // the pages the pinned reader reaches are not cut while it is open
+        assertThat(store.shrinkTarget()).isEqualTo(target);
+        verifyTree(pinned, 0, model0);
+        pinned.close();
+      }
+      store.shrinkStep();
+    }
+    assertThat(store.shrinkTarget()).isZero();
+    assertThat(store.pageCount()).isLessThanOrEqualTo(target);
+    verifyTree(store, 0, model0);
+    verifyTree(store, 2, model2);
+    store.close();
+    store = open(4096);
+    assertThat(store.pageCount()).isLessThanOrEqualTo(target);
+    verifyTree(store, 0, model0);
+    verifyTree(store, 2, model2);
+    store.close();
+  }
+
+  private static void verifyTree(
+      final PageStore store, final int tree, final TreeMap<Key, byte[]> m) {
+    try (PageStore.View v = store.view()) {
+      verifyTree(v, tree, m);
+    }
+  }
+
+  private static void verifyTree(
+      final PageStore.View v, final int tree, final TreeMap<Key, byte[]> m) {
+    for (final Map.Entry<Key, byte[]> e : m.entrySet()) {
+      assertThat(v.get(tree, e.getKey().b)).isEqualTo(e.getValue());
+    }
+    int n = 0;
+    final KeyCursor c = v.cursor(tree);
+    for (c.first(); c.isValid(); c.next()) {
+      n++;
+    }
+    assertThat(n).isEqualTo(m.size());
+  }
 }

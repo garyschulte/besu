@@ -76,6 +76,18 @@ final class FreeSpace {
   private long nextPid;
   private final PageFile file;
 
+  // The shrink: no page at or past the fence is handed out while pages there are moved below it,
+  // so that the file can be cut at the fence once every page past it is free. The free pages past
+  // the fence are kept in fenced, apart from the reusable ones (which all lie below the fence).
+  private int fence = Integer.MAX_VALUE;
+  private final BitSet fenced = new BitSet();
+  private long fencedPages;
+  // pages whose subtree holds no page at or past the fence: the shrink's walk does not descend
+  // into them again. Pages are immutable while live, so a bit holds until the page is freed.
+  private final BitSet clean = new BitSet();
+  // pages handed out past the fence because nothing below it fitted
+  private long spilled;
+
   FreeSpace(final PageFile file, final long nextPid) {
     this.file = file;
     this.nextPid = nextPid;
@@ -120,7 +132,33 @@ final class FreeSpace {
         }
       }
     }
+    if (fence != Integer.MAX_VALUE) {
+      final long at = allocateFenced(n);
+      if (at >= 0) {
+        return at;
+      }
+    }
     return allocateFresh(n);
+  }
+
+  /**
+   * Takes n contiguous pages from the free pages past the fence, the lowest first, or returns -1:
+   * for writes that find no room below it. The shrink moves them below the fence later.
+   */
+  private long allocateFenced(final int n) {
+    int i = fenced.nextSetBit(fence);
+    for (int tries = 0; i >= 0 && tries < 4096; tries++) {
+      final int end = fenced.nextClearBit(i);
+      if (end - i >= n) {
+        fenced.clear(i, i + n);
+        fencedPages -= n;
+        bornSinceCapture.set(i, i + n);
+        spilled += n;
+        return i;
+      }
+      i = fenced.nextSetBit(end);
+    }
+    return -1;
   }
 
   /**
@@ -153,8 +191,8 @@ final class FreeSpace {
       }
       runCursor = Math.max(i, 0);
     }
-    if (reusablePages > maxSpare) {
-      // too many free pages are scattered: the file must not grow past them
+    if (reusablePages > maxSpare || fence != Integer.MAX_VALUE) {
+      // too many free pages are scattered, or the file is shrinking: it must not grow
       return -1;
     }
     out[0] = max;
@@ -183,9 +221,186 @@ final class FreeSpace {
 
   private void release(final int s, final int n) {
     trimmed.clear(s, s + n);
-    reusable.set(s, s + n);
-    reusablePages += n;
-    lowWater = Math.min(lowWater, s);
+    addFree(s, n);
+  }
+
+  /** Makes pages [s, s + n) free to hand out: reusable below the fence, fenced past it. */
+  private void addFree(final int s, final int n) {
+    clean.clear(s, s + n);
+    final int e = s + n;
+    final int mid = Math.max(s, Math.min(e, fence));
+    if (mid > s) {
+      reusable.set(s, mid);
+      reusablePages += mid - s;
+      lowWater = Math.min(lowWater, s);
+    }
+    if (e > mid) {
+      fenced.set(mid, e);
+      fencedPages += e - mid;
+    }
+  }
+
+  // ---- shrinking ----
+
+  /** The fence, or Integer.MAX_VALUE when the file is not shrinking. */
+  int fence() {
+    return fence;
+  }
+
+  long fencedPages() {
+    return fencedPages;
+  }
+
+  /** Pages handed out past the fence because nothing below it fitted, since it was set. */
+  long spilledPages() {
+    return spilled;
+  }
+
+  /** Pages of the runs kept for the next free-page bitmaps. */
+  long reservedPages() {
+    long n = 0;
+    for (final long[] r : reservedRuns) {
+      n += r[1];
+    }
+    return n;
+  }
+
+  /**
+   * Starts a shrink to at pages: no page at or past it is handed out from here on, while the free
+   * pages below it last. Keeps runs of bitmapPages free pages below it for the free-page bitmaps
+   * the checkpoints write meanwhile, which would land past the fence otherwise. Returns false, and
+   * starts nothing, if the pages below it have no room for them.
+   */
+  boolean setFence(final int at, final int bitmapPages, final int bitmapRuns) {
+    liftFence();
+    if (at >= nextPid) {
+      return false;
+    }
+    fence = at;
+    spilled = 0;
+    final int top = reusable.length();
+    if (top > at) {
+      final BitSet past = reusable.get(at, top);
+      final long n = past.cardinality();
+      for (int i = past.nextSetBit(0); i >= 0; i = past.nextSetBit(i + 1)) {
+        final int end = past.nextClearBit(i);
+        fenced.set(at + i, at + end);
+        i = end;
+      }
+      reusable.clear(at, top);
+      reusablePages -= n;
+      fencedPages += n;
+    }
+    // runs kept for the bitmap past the fence would put the bitmap there
+    for (final java.util.Iterator<long[]> it = reservedRuns.iterator(); it.hasNext(); ) {
+      final long[] r = it.next();
+      if (r[0] + r[1] > at) {
+        it.remove();
+        addFree((int) r[0], (int) r[1]);
+      }
+    }
+    clean.clear();
+    for (int k = reservedRuns.size(); k < bitmapRuns; k++) {
+      final int run = freeRunBelowFence(bitmapPages);
+      if (run < 0) {
+        liftFence();
+        return false;
+      }
+      reusable.clear(run, run + bitmapPages);
+      reusablePages -= bitmapPages;
+      reservedRuns.addLast(new long[] {run, bitmapPages});
+    }
+    return true;
+  }
+
+  /** The first run of n reusable pages, or -1. */
+  private int freeRunBelowFence(final int n) {
+    int i = reusable.nextSetBit(0);
+    while (i >= 0) {
+      final int end = reusable.nextClearBit(i);
+      if (end - i >= n) {
+        return i;
+      }
+      i = reusable.nextSetBit(end);
+    }
+    return -1;
+  }
+
+  /** Forgets which subtrees were found to lie below the fence, so that they are walked again. */
+  void resetClean() {
+    clean.clear();
+  }
+
+  /** Ends a shrink without cutting the file: the pages past the fence are reusable again. */
+  void liftFence() {
+    if (fence == Integer.MAX_VALUE) {
+      return;
+    }
+    final int first = fenced.nextSetBit(0);
+    if (first >= 0) {
+      reusable.or(fenced);
+      reusablePages += fencedPages;
+      lowWater = Math.min(lowWater, first);
+    }
+    fenced.clear();
+    fencedPages = 0;
+    fence = Integer.MAX_VALUE;
+    clean.clear();
+  }
+
+  /** Free pages at or past the fence that wait for checkpoints or readers. */
+  long pendingPastFence() {
+    if (fence == Integer.MAX_VALUE) {
+      return 0;
+    }
+    long n = 0;
+    for (final ArrayDeque<Pending> queue :
+        java.util.List.of(pending, uncaptured, reservedPending)) {
+      for (final Pending p : queue) {
+        for (int i = 0; i < p.size; i++) {
+          final long s = p.starts[i];
+          final long e = s + p.lengths[i];
+          if (e > fence) {
+            n += e - Math.max(s, fence);
+          }
+        }
+      }
+    }
+    return n;
+  }
+
+  /** Whether every page from the fence to the end of the file is free to cut. */
+  boolean tailFree() {
+    return fence != Integer.MAX_VALUE && fencedPages == nextPid - fence;
+  }
+
+  /**
+   * Cuts the file at the fence, once {@link #tailFree}: no reader or meta page reaches a page past
+   * it, as each was free and done waiting. Returns the new page count.
+   */
+  long truncateAtFence() {
+    if (!tailFree()) {
+      throw new IllegalStateException("pages past the fence are still in use");
+    }
+    final int at = fence;
+    fenced.clear();
+    fencedPages = 0;
+    trimmed.clear(at, Math.max(at, trimmed.length()));
+    bornSinceCapture.clear(at, Math.max(at, bornSinceCapture.length()));
+    clean.clear(at, Math.max(at, clean.length()));
+    nextPid = at;
+    fence = Integer.MAX_VALUE;
+    runCursor = Math.min(runCursor, at);
+    return nextPid;
+  }
+
+  /** Whether the subtree at pid is known to hold no page past the fence. */
+  boolean isClean(final long pid) {
+    return clean.get((int) pid);
+  }
+
+  void markClean(final long pid) {
+    clean.set((int) pid);
   }
 
   /**
@@ -197,12 +412,14 @@ final class FreeSpace {
     int n = 0;
     int i = from[0];
     while (true) {
-      i = reusable.nextSetBit(i);
+      // the reusable pages all lie below the fence, the fenced ones past it
+      final int r = reusable.nextSetBit(i);
+      i = r >= 0 ? r : fenced.nextSetBit(Math.max(i, fence == Integer.MAX_VALUE ? i : fence));
       if (i < 0) {
         from[0] = -1;
         return n;
       }
-      final int end = reusable.nextClearBit(i);
+      final int end = (r >= 0 ? reusable : fenced).nextClearBit(i);
       int j = trimmed.nextClearBit(i);
       while (j < end) {
         if (n == starts.length) {
@@ -233,9 +450,7 @@ final class FreeSpace {
       return;
     }
     final int s = (int) start;
-    reusable.set(s, s + n);
-    reusablePages += n;
-    lowWater = Math.min(lowWater, s);
+    addFree(s, n);
     bornSinceCapture.clear(s, s + n);
   }
 
@@ -322,7 +537,7 @@ final class FreeSpace {
       pendingPages -= p.pages;
       for (int i = 0; i < p.size; i++) {
         final int s = (int) p.starts[i];
-        if (p.reserved) {
+        if (p.reserved && s + p.lengths[i] <= fence) {
           reservedRuns.addLast(new long[] {s, p.lengths[i]});
           if (reservedRuns.size() > MAX_RESERVED_RUNS) {
             final long[] old = reservedRuns.pollFirst();
@@ -341,6 +556,7 @@ final class FreeSpace {
    */
   long[] snapshotAllFree() {
     final BitSet all = (BitSet) reusable.clone();
+    all.or(fenced);
     for (final long[] r : reservedRuns) {
       all.set((int) r[0], (int) (r[0] + r[1]));
     }

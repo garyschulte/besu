@@ -51,7 +51,8 @@ public final class PageFile implements AutoCloseable {
   public static final long CHUNK_SIZE = 1L << 30;
 
   private final Path base;
-  private final Arena arena;
+  // one arena per chunk mapping, so that a chunk cut off the end can be unmapped on its own
+  private volatile Arena[] arenas = new Arena[0];
   private final int pageSize;
   private final int pageShift;
   private final int chunkShift; // pid >>> chunkShift = chunk index
@@ -76,7 +77,6 @@ public final class PageFile implements AutoCloseable {
     this.pageShift = Integer.numberOfTrailingZeros(pageSize);
     this.chunkShift = 30 - pageShift;
     this.pageInChunkMask = (1L << chunkShift) - 1;
-    this.arena = Arena.ofShared();
     this.chunks = new MemorySegment[0];
     this.files = new RandomAccessFile[0];
     try {
@@ -171,6 +171,7 @@ public final class PageFile implements AutoCloseable {
     final MemorySegment[] grown = Arrays.copyOf(current, (int) needChunks);
     final RandomAccessFile[] grownFiles = Arrays.copyOf(files, (int) needChunks);
     final int[] grownFds = Arrays.copyOf(fds, (int) needChunks);
+    final Arena[] grownArenas = Arrays.copyOf(arenas, (int) needChunks);
     try {
       for (int i = current.length; i < needChunks; i++) {
         final Path p = chunkPath(i);
@@ -186,7 +187,8 @@ public final class PageFile implements AutoCloseable {
           }
         }
         grownFiles[i] = raf;
-        grown[i] = map(raf);
+        grownArenas[i] = Arena.ofShared();
+        grown[i] = map(raf, grownArenas[i]);
         grownFds[i] = openReadOnly(p);
       }
     } catch (final IOException e) {
@@ -194,7 +196,58 @@ public final class PageFile implements AutoCloseable {
     }
     files = grownFiles;
     fds = grownFds;
+    arenas = grownArenas;
     chunks = grown;
+  }
+
+  /**
+   * Cuts the file to the chunks that hold its first pageCount pages: the chunk files past them are
+   * unmapped, closed and deleted. No thread may read, write or punch a page in those chunks, now or
+   * while this runs; {@link #ensureMapped} creates them again when needed.
+   */
+  public synchronized void shrinkTo(final long pageCount) {
+    final int keep = (int) ((pageCount + pageInChunkMask) >>> chunkShift);
+    final MemorySegment[] current = chunks;
+    if (keep >= current.length) {
+      return;
+    }
+    synchronized (syncLock) {
+      final RandomAccessFile[] oldFiles = files;
+      final int[] oldFds = fds;
+      final Arena[] oldArenas = arenas;
+      chunks = Arrays.copyOf(current, keep);
+      files = Arrays.copyOf(oldFiles, keep);
+      fds = Arrays.copyOf(oldFds, keep);
+      arenas = Arrays.copyOf(oldArenas, keep);
+      synchronized (dirty) {
+        dirty.clear(keep, Math.max(keep, dirty.length()));
+        created = true; // the directory changed: synced with the next checkpoint
+      }
+      try {
+        for (int i = keep; i < current.length; i++) {
+          oldArenas[i].close();
+          oldFiles[i].close();
+          final int rc = (int) CLOSE.invokeExact(oldFds[i]);
+        }
+        synchronized (punchLock) {
+          for (int i = keep; i < rwFds.length; i++) {
+            if (rwFds[i] >= 0) {
+              final int rc = (int) CLOSE.invokeExact(rwFds[i]);
+            }
+          }
+          if (rwFds.length > keep) {
+            rwFds = Arrays.copyOf(rwFds, keep);
+          }
+        }
+        for (int i = current.length - 1; i >= keep; i--) {
+          Files.deleteIfExists(chunkPath(i));
+        }
+      } catch (final IOException e) {
+        throw new UncheckedIOException(e);
+      } catch (final Throwable t) {
+        throw new IllegalStateException(t);
+      }
+    }
   }
 
   // madvise advice for the mappings, from -Dpagestore.madvise=random|normal (default: none given)
@@ -402,7 +455,7 @@ public final class PageFile implements AutoCloseable {
     return pageInChunkMask + 1;
   }
 
-  private MemorySegment map(final RandomAccessFile raf) throws IOException {
+  private MemorySegment map(final RandomAccessFile raf, final Arena arena) throws IOException {
     // map() is interruptible: hold the interrupt status back while it runs
     final boolean interrupted = Thread.interrupted();
     try {
@@ -562,7 +615,10 @@ public final class PageFile implements AutoCloseable {
       }
     }
     chunks = new MemorySegment[0];
-    arena.close();
+    for (final Arena a : arenas) {
+      a.close();
+    }
+    arenas = new Arena[0];
     try {
       for (final RandomAccessFile raf : files) {
         raf.close();

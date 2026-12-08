@@ -71,4 +71,85 @@ class FreeSpaceTest {
       assertThat(runs(f, 1, 4)).containsExactly("10+5");
     }
   }
+
+  @Test
+  void fenceKeepsWritersBelowItAndCutsTheFileOnceThePagesPastItAreFree() {
+    try (PageFile file = new PageFile(dir.resolve("p"), 4096)) {
+      final FreeSpace f = new FreeSpace(file, 2);
+      f.allocateFresh(1000); // pages 2..1001
+      f.unallocate(100, 50);
+      f.unallocate(600, 100);
+      f.unallocate(900, 50);
+      // a run below the fence is kept for the free-page bitmap
+      assertThat(f.setFence(500, 10, 1)).isTrue();
+      assertThat(f.reservedPages()).isEqualTo(10);
+      assertThat(f.fencedPages()).isEqualTo(150);
+      assertThat(f.reusablePages()).isEqualTo(40);
+      // writers get pages below the fence, and past it only when nothing below fits
+      assertThat(f.allocate(1)).isEqualTo(110);
+      assertThat(f.allocate(45)).isEqualTo(600);
+      assertThat(f.spilledPages()).isEqualTo(45);
+      assertThat(f.allocateRun(1, 64, Long.MAX_VALUE, new int[1])).isEqualTo(111);
+      // the fenced pages are free in the persisted bitmap and are punched like reusable ones
+      assertThat(java.util.BitSet.valueOf(f.snapshotAllFree()).get(650)).isTrue();
+      assertThat(runs(f, 1, 8)).contains("645+55", "900+50");
+      assertThat(f.tailFree()).isFalse();
+      f.unallocate(500, 100);
+      f.unallocate(600, 45);
+      f.unallocate(700, 200);
+      f.unallocate(950, 52);
+      assertThat(f.tailFree()).isTrue();
+      assertThat(f.truncateAtFence()).isEqualTo(500);
+      assertThat(f.nextPid()).isEqualTo(500);
+      assertThat(f.fence()).isEqualTo(Integer.MAX_VALUE);
+      // the file grows from the cut again
+      assertThat(f.allocateFresh(1)).isEqualTo(500);
+    }
+  }
+
+  @Test
+  void liftedFenceMakesThePagesPastItReusableAgain() {
+    try (PageFile file = new PageFile(dir.resolve("p"), 4096)) {
+      final FreeSpace f = new FreeSpace(file, 2);
+      f.allocateFresh(1000);
+      f.unallocate(100, 50);
+      f.unallocate(600, 100);
+      assertThat(f.setFence(500, 1, 0)).isTrue();
+      assertThat(f.reusablePages()).isEqualTo(50);
+      f.markClean(120);
+      f.liftFence();
+      assertThat(f.reusablePages()).isEqualTo(150);
+      assertThat(f.fencedPages()).isZero();
+      assertThat(f.isClean(120)).isFalse();
+      // no run below the fence fits the bitmap: no shrink starts
+      assertThat(f.setFence(500, 60, 1)).isFalse();
+      assertThat(f.fence()).isEqualTo(Integer.MAX_VALUE);
+      assertThat(f.reusablePages()).isEqualTo(150);
+    }
+  }
+
+  @Test
+  void shrinkDeletesTheChunkFilesPastTheCut() throws Exception {
+    final Path base = dir.resolve("data.pages");
+    try (PageFile file = new PageFile(base, 4096)) {
+      final long ppc = file.pagesPerChunk();
+      file.ensureMapped(3 * ppc);
+      final byte[] page = new byte[4096];
+      java.util.Arrays.fill(page, (byte) 7);
+      file.write(2 * ppc + 5, page, 0, page.length);
+      file.write(3, page, 0, page.length);
+      file.sync();
+      file.shrinkTo(ppc - 10);
+      assertThat(file.fileSize()).isEqualTo(PageFile.CHUNK_SIZE);
+      assertThat(java.nio.file.Files.exists(dir.resolve("data.pages.00001"))).isFalse();
+      assertThat(java.nio.file.Files.exists(dir.resolve("data.pages.00002"))).isFalse();
+      assertThat(file.segment(3).get(Pages.BYTE, file.offset(3))).isEqualTo((byte) 7);
+      // growing again creates empty chunks
+      file.ensureMapped(3 * ppc);
+      assertThat(file.segment(2 * ppc + 5).get(Pages.BYTE, file.offset(2 * ppc + 5))).isZero();
+    }
+    try (PageFile file = new PageFile(base, 4096)) {
+      assertThat(file.fileSize()).isEqualTo(3 * PageFile.CHUNK_SIZE);
+    }
+  }
 }

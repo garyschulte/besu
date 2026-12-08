@@ -335,6 +335,7 @@ public final class PageStore implements AutoCloseable {
     checkpointSync();
     buildFilters();
     startTrimmer();
+    startShrinker();
   }
 
   // seconds between passes that give the disk blocks of free pages back (0: never), the free runs
@@ -343,6 +344,319 @@ public final class PageStore implements AutoCloseable {
   private static final int TRIM_MIN_PAGES = Integer.getInteger("pagestore.trimMinPages", 1);
   private static final int TRIM_BATCH = 256;
   private volatile Thread trimmer;
+
+  // ---- shrinking the file ----
+  // How often the shrinker checks (0: never shrink), how many whole chunks a shrink must save, the
+  // room it leaves below its target for writes meanwhile (percent of the pages in use, at least two
+  // chunks), and how many pages each checkpoint moves and leaves it reads for overflow runs.
+  private static final long SHRINK_CHECK_SECONDS = Long.getLong("pagestore.shrinkSeconds", 60);
+  private static final long SHRINK_RETRY_SECONDS =
+      Long.getLong("pagestore.shrinkRetrySeconds", 3600);
+  private static final int SHRINK_MIN_CHUNKS = Integer.getInteger("pagestore.shrinkMinChunks", 4);
+  private static final int SHRINK_MARGIN_PERCENT =
+      Integer.getInteger("pagestore.shrinkMarginPercent", 5);
+  private static final long SHRINK_MOVE_PAGES = Long.getLong("pagestore.shrinkMovePages", 32768);
+  private static final long SHRINK_READ_LEAVES = Long.getLong("pagestore.shrinkReadLeaves", 16384);
+  // checks in a row that find every tree below the target and pages past it still in use, before
+  // the leaves of one more tree are read for overflow runs
+  private static final int SHRINK_STALL_CHECKS = 3;
+  private static final int BITMAP_RUNS = 3;
+  private volatile Thread shrinker;
+  // the target of the shrink under way, in pages: checkpoints move pages past it below it (0: none)
+  private volatile long relocateLimit;
+  // per tree: whether a checkpoint reads its leaves below the target for overflow runs past it
+  private volatile boolean[] scanLeaves;
+  // bumped when what the walk covers changes; a pass that finds every tree below the target
+  // publishes the generation it started with
+  private volatile int scanGen;
+  private volatile int cleanGen = -1;
+  // leaves per tree, as far as a pass walked (checkpoint thread)
+  private long[] treeLeaves;
+  // the tree the next pass starts with, so that a budget spent early does not favour one tree
+  private int relocateFrom;
+  private final java.util.concurrent.atomic.AtomicLong relocatedPages =
+      new java.util.concurrent.atomic.AtomicLong();
+  private final java.util.concurrent.atomic.AtomicLong relocateLeavesRead =
+      new java.util.concurrent.atomic.AtomicLong();
+  private long shrinkStarted;
+  private long nextShrinkAttempt;
+  private int shrinkStalls;
+  private long lastShrinkLog;
+
+  /**
+   * Starts the thread that shrinks the page file when much of it is free: it picks a target length,
+   * a whole number of chunks that holds the pages in use with room to spare, and fences the pages
+   * past it off from writers. Each checkpoint then moves some pages from past the target below it
+   * (see {@link #relocateStep}); once every page past it is free, and no reader or meta page
+   * reaches one, the shrinker cuts the chunk files off.
+   */
+  private void startShrinker() {
+    if (SHRINK_CHECK_SECONDS <= 0) {
+      return;
+    }
+    final Thread t =
+        new Thread(
+            () -> {
+              try {
+                Thread.sleep(60_000);
+                while (!closed.get()) {
+                  shrinkStep();
+                  Thread.sleep(SHRINK_CHECK_SECONDS * 1000);
+                }
+              } catch (final InterruptedException e) {
+                // closing
+              } catch (final RuntimeException e) {
+                if (!closed.get()) {
+                  LOG.warn("page file shrinking stopped: {}", e.toString(), e);
+                  synchronized (free) {
+                    free.liftFence();
+                  }
+                  relocateLimit = 0;
+                }
+              }
+            },
+            "pagestore-shrink");
+    t.setDaemon(true);
+    shrinker = t;
+    t.start();
+  }
+
+  private static double gib(final long pages, final int pageSize) {
+    return pages * (double) pageSize / (1L << 30);
+  }
+
+  /** One check of the shrinker: starts, follows, cuts or gives up a shrink. */
+  void shrinkStep() {
+    final int ps = config.pageSize();
+    if (bulkLoadsOpen.get() > 0) {
+      if (relocateLimit > 0) {
+        cancelShrink("a bulk load started");
+      }
+      return;
+    }
+    final long limit = relocateLimit;
+    if (limit == 0) {
+      maybeStartShrink();
+      return;
+    }
+    final long tail;
+    final long fenced;
+    final long pendingPast;
+    final long reusable;
+    final long spilled;
+    synchronized (free) {
+      if (free.tailFree()) {
+        final long before = free.nextPid();
+        free.truncateAtFence();
+        file.shrinkTo(limit);
+        relocateLimit = 0;
+        LOG.info(
+            "shrank the page file from {} to {} GiB in {} min: moved {} pages ({} leaves read)",
+            String.format("%.1f", gib(before, ps)),
+            String.format("%.1f", gib(limit, ps)),
+            (System.nanoTime() - shrinkStarted) / 60_000_000_000L,
+            relocatedPages.get(),
+            relocateLeavesRead.get());
+        nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
+        return;
+      }
+      tail = free.nextPid() - limit;
+      fenced = free.fencedPages();
+      pendingPast = free.pendingPastFence();
+      reusable = free.reusablePages();
+      spilled = free.spilledPages();
+    }
+    final long inUse = tail - fenced - pendingPast;
+    if (reusable < Math.min(file.pagesPerChunk() / 2, limit / 20)) {
+      cancelShrink(String.format("only %.1f GiB left free below the target", gib(reusable, ps)));
+      return;
+    }
+    if (System.nanoTime() - lastShrinkLog > 600_000_000_000L) {
+      lastShrinkLog = System.nanoTime();
+      LOG.info(
+          "shrinking the page file to {} GiB: {} GiB past it still in use, {} GiB freed and waiting"
+              + " for readers, {} GiB free; moved {} pages so far, {} handed out past it",
+          String.format("%.1f", gib(limit, ps)),
+          String.format("%.2f", gib(inUse, ps)),
+          String.format("%.2f", gib(pendingPast, ps)),
+          String.format("%.1f", gib(fenced, ps)),
+          relocatedPages.get(),
+          spilled);
+    }
+    if (inUse > 0 && cleanGen == scanGen) {
+      // every tree lies below the target, as far as the walk reads them, yet pages past it are in
+      // use: overflow runs of a tree whose leaves are not read, or pages not in a tree yet
+      if (++shrinkStalls < SHRINK_STALL_CHECKS) {
+        return;
+      }
+      shrinkStalls = 0;
+      final boolean[] scan = scanLeaves.clone();
+      int pick = -1;
+      for (int t = 0; t < scan.length; t++) {
+        if (!scan[t] && current.roots[t] != 0 && (pick < 0 || treeLeaves[t] < treeLeaves[pick])) {
+          pick = t;
+        }
+      }
+      if (pick < 0) {
+        cancelShrink(
+            String.format("%.2f GiB past the target are in use but in no tree", gib(inUse, ps)));
+        return;
+      }
+      scan[pick] = true;
+      LOG.info(
+          "shrink: {} GiB past the target are not found yet; reading the leaves of tree {} ({}"
+              + " leaves) for overflow runs",
+          String.format("%.2f", gib(inUse, ps)),
+          treeLabel(pick),
+          treeLeaves[pick]);
+      synchronized (free) {
+        free.resetClean();
+      }
+      scanLeaves = scan;
+      scanGen++;
+    } else {
+      shrinkStalls = 0;
+    }
+  }
+
+  private void maybeStartShrink() {
+    if (System.nanoTime() - nextShrinkAttempt < 0) {
+      return;
+    }
+    final int ps = config.pageSize();
+    final long ppc = file.pagesPerChunk();
+    final long next;
+    final long live;
+    final long pending;
+    synchronized (free) {
+      next = free.nextPid();
+      pending = free.pendingPages();
+      live = next - free.reusablePages() - pending - free.reservedPages();
+    }
+    final long margin = Math.max(2 * ppc, live * SHRINK_MARGIN_PERCENT / 100);
+    final long target = (live + pending + margin + ppc - 1) / ppc * ppc;
+    final long chunksNow = (next + ppc - 1) / ppc;
+    if (chunksNow - target / ppc < SHRINK_MIN_CHUNKS) {
+      nextShrinkAttempt = System.nanoTime() + SHRINK_CHECK_SECONDS * 5_000_000_000L;
+      return;
+    }
+    startShrink(target);
+  }
+
+  /**
+   * Starts a shrink of the file to target pages (see {@link #startShrinker}); false if it cannot
+   * start. Tests call it with any target, the shrinker with a whole number of chunks.
+   */
+  boolean startShrink(final long target) {
+    final int ps = config.pageSize();
+    final long next;
+    synchronized (free) {
+      next = free.nextPid();
+    }
+    // the trees that keep values in overflow pages: their leaves are read for runs past the target
+    final boolean[] scan = new boolean[treeIds.size()];
+    final java.util.Random rnd = new java.util.Random(next);
+    try (View v = view()) {
+      for (int t = 0; t < scan.length; t++) {
+        scan[t] = btree.sampleOverflow(v.roots.roots[t], 64, rnd);
+      }
+    }
+    final long bitmapPages = ((next + 63) / 64 * 8 + ps - 1) / ps;
+    final long toMove;
+    synchronized (free) {
+      if (!free.setFence((int) target, (int) bitmapPages, BITMAP_RUNS)) {
+        LOG.info(
+            "not shrinking the page file to {} GiB: no free run below it for the free-page bitmap",
+            String.format("%.1f", gib(target, ps)));
+        nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
+        return false;
+      }
+      toMove = free.nextPid() - target - free.fencedPages() - free.pendingPastFence();
+    }
+    if (treeLeaves == null) {
+      treeLeaves = new long[scan.length];
+    }
+    relocatedPages.set(0);
+    relocateLeavesRead.set(0);
+    shrinkStalls = 0;
+    shrinkStarted = System.nanoTime();
+    lastShrinkLog = shrinkStarted;
+    scanLeaves = scan;
+    scanGen++;
+    relocateLimit = target;
+    final StringBuilder scanned = new StringBuilder();
+    for (int t = 0; t < scan.length; t++) {
+      if (scan[t]) {
+        scanned.append(scanned.length() == 0 ? "" : ", ").append(treeLabel(t));
+      }
+    }
+    LOG.info(
+        "shrinking the page file from {} to {} GiB: {} GiB in use past the target to move; leaves"
+            + " read for overflow runs in trees [{}]",
+        String.format("%.1f", gib(next, ps)),
+        String.format("%.1f", gib(target, ps)),
+        String.format("%.2f", gib(toMove, ps)),
+        scanned);
+    return true;
+  }
+
+  /** The target of the shrink under way, in pages, or 0. */
+  long shrinkTarget() {
+    return relocateLimit;
+  }
+
+  private void cancelShrink(final String why) {
+    synchronized (free) {
+      free.liftFence();
+    }
+    relocateLimit = 0;
+    nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
+    LOG.info("gave up shrinking the page file for now: {}", why);
+  }
+
+  /**
+   * Moves pages past the shrink target below it, within this checkpoint's budget, on the checkpoint
+   * thread: the only one that writes the trees' pages, after the frozen commits are applied and
+   * before the roots are published. The old pages are freed with the commits' frees.
+   */
+  private void relocateStep(final long[] roots, final long limit, final VersionAlloc alloc) {
+    final boolean[] scan = scanLeaves;
+    final int gen = scanGen;
+    if (treeLeaves == null || treeLeaves.length != roots.length) {
+      treeLeaves = new long[roots.length];
+    }
+    final BTree.Relocation r =
+        new BTree.Relocation(
+            limit,
+            SHRINK_MOVE_PAGES,
+            SHRINK_READ_LEAVES,
+            pid -> {
+              synchronized (free) {
+                return free.isClean(pid);
+              }
+            },
+            pid -> {
+              synchronized (free) {
+                free.markClean(pid);
+              }
+            });
+    boolean all = true;
+    final int n = roots.length;
+    for (int k = 0; k < n; k++) {
+      final int t = (relocateFrom + k) % n;
+      r.scanLeaves = scan[t];
+      final long seen = r.leavesSeen;
+      roots[t] = btree.relocate(roots[t], r, alloc);
+      all &= BTree.relocatedClean(r);
+      treeLeaves[t] = Math.max(treeLeaves[t], r.leavesSeen - seen);
+    }
+    relocateFrom = (relocateFrom + 1) % n;
+    relocatedPages.addAndGet(r.moved);
+    relocateLeavesRead.addAndGet(r.leavesRead);
+    if (all) {
+      cleanGen = gen;
+    }
+  }
 
   /**
    * Starts the thread that punches holes in the page file where pages are free, so that free space
@@ -1791,6 +2105,12 @@ public final class PageStore implements AutoCloseable {
           roots[t] = applyWithReadAhead(roots[t], merged, alloc);
         }
       }
+      final long limit = relocateLimit;
+      if (limit > 0 && bulkLoadsOpen.get() == 0) {
+        // the walk reads the pages the apply wrote
+        applyStaging.flush();
+        relocateStep(roots, limit, alloc);
+      }
     } finally {
       applyStaging.flush();
       // before the free pages are persisted below
@@ -2191,13 +2511,14 @@ public final class PageStore implements AutoCloseable {
     if (!closed.compareAndSet(false, true)) {
       return;
     }
-    final Thread tr = trimmer;
-    if (tr != null) {
-      tr.interrupt();
-      try {
-        tr.join();
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
+    for (final Thread tr : new Thread[] {trimmer, shrinker}) {
+      if (tr != null) {
+        tr.interrupt();
+        try {
+          tr.join();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
       }
     }
     writeLock.lock();

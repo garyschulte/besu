@@ -382,6 +382,229 @@ public final class BTree {
     alloc.free(root, 1);
   }
 
+  // =====================================================================================
+  // relocation: moving a tree's pages below a page limit, so that the file can be cut there
+  // =====================================================================================
+
+  /**
+   * One pass of moving pages at or past {@link #limit} below it, over one or more trees. Moves stop
+   * once the budgets are spent; what is left is moved by a later pass.
+   */
+  static final class Relocation {
+    final long limit;
+    // whether the subtree at a page is known to hold no page past the limit, and to mark it so
+    final java.util.function.LongPredicate isClean;
+    final java.util.function.LongConsumer markClean;
+    // pages left to move, and leaves below the limit left to read for their overflow runs
+    long movePages;
+    long readLeaves;
+    // per tree: read the leaves below the limit too, for overflow runs past it
+    boolean scanLeaves;
+    // results: pages moved, leaves read, leaves seen (counted only where a pass descends)
+    long moved;
+    long leavesRead;
+    long leavesSeen;
+    // whether the subtree just walked now holds no page past the limit
+    private boolean lastClean;
+
+    Relocation(
+        final long limit,
+        final long movePages,
+        final long readLeaves,
+        final java.util.function.LongPredicate isClean,
+        final java.util.function.LongConsumer markClean) {
+      this.limit = limit;
+      this.movePages = movePages;
+      this.readLeaves = readLeaves;
+      this.isClean = isClean;
+      this.markClean = markClean;
+    }
+
+    boolean spent() {
+      return movePages <= 0;
+    }
+  }
+
+  /**
+   * Moves the pages of the tree at root that lie at or past r.limit below it, as far as r's budgets
+   * go, and returns the new root. A moved page is copied to a page the allocator hands out, and the
+   * pages above it are copied too, as for any write: the old ones are freed through alloc, so
+   * readers of older versions keep them. Overflow runs are moved with the leaf that refers to them;
+   * leaves below the limit are read for them only with r.scanLeaves. Sets whether the whole tree
+   * now lies below the limit, see {@link #relocatedClean}.
+   */
+  long relocate(final long root, final Relocation r, final Alloc alloc) {
+    if (root == 0) {
+      r.lastClean = true;
+      return 0;
+    }
+    return relocateNode(root, height(root) - 1, r, alloc);
+  }
+
+  /** Whether the tree the last {@link #relocate} walked lies wholly below the limit. */
+  static boolean relocatedClean(final Relocation r) {
+    return r.lastClean;
+  }
+
+  private long relocateNode(
+      final long pid, final int level, final Relocation r, final Alloc alloc) {
+    if (level == 0) {
+      return relocateLeaf(pid, r, alloc);
+    }
+    if (pid < r.limit && r.isClean.test(pid)) {
+      r.lastClean = true;
+      return pid;
+    }
+    if (r.spent()) {
+      r.lastClean = false;
+      return pid;
+    }
+    final MemorySegment s = file.segment(pid);
+    final long p = file.offset(pid);
+    final int cnt = Pages.count(s, p);
+    // the new page of each child that moved; 0 where it stayed (page 0 is a meta page, no child)
+    long[] movedTo = null;
+    boolean clean = true;
+    for (int i = -1; i < cnt; i++) {
+      final long c = Pages.branchChild(s, p, i);
+      if (level == 1) {
+        r.leavesSeen++;
+      }
+      final long nc = relocateNode(c, level - 1, r, alloc);
+      clean &= r.lastClean;
+      if (nc != c) {
+        if (movedTo == null) {
+          movedTo = new long[cnt + 1];
+        }
+        movedTo[i + 1] = nc;
+      }
+    }
+    long out = pid;
+    if (movedTo != null || pid >= r.limit) {
+      // a child moved, so this page changes, or it lies past the limit itself: a new copy
+      alloc.safePoint();
+      out = alloc.allocate(1);
+      final MemorySegment d = alloc.stage(out, 1);
+      MemorySegment.copy(s, p, d, 0, pageSize);
+      if (movedTo != null) {
+        for (int i = -1; i < cnt; i++) {
+          final long nc = movedTo[i + 1];
+          if (nc != 0) {
+            d.set(LONG, i < 0 ? 8 : Pages.branchSlot(0, i) + 8, nc);
+          }
+        }
+      }
+      alloc.free(pid, 1);
+      r.moved++;
+      r.movePages--;
+      clean &= out < r.limit;
+    }
+    if (clean) {
+      r.markClean.accept(out);
+    }
+    r.lastClean = clean;
+    return out;
+  }
+
+  private long relocateLeaf(final long pid, final Relocation r, final Alloc alloc) {
+    final boolean past = pid >= r.limit;
+    if (!past && (!r.scanLeaves || r.isClean.test(pid))) {
+      r.lastClean = true;
+      return pid;
+    }
+    if (past ? r.spent() : r.readLeaves <= 0) {
+      r.lastClean = false;
+      return pid;
+    }
+    final MemorySegment s = readLeaf(pid);
+    if (s == null) {
+      throw new IllegalStateException("page " + pid + " is not a leaf");
+    }
+    r.leavesRead++;
+    if (!past) {
+      r.readLeaves--;
+    }
+    final int cnt = Pages.count(s, 0);
+    // the cells whose overflow runs reach past the limit
+    int[] runs = null;
+    int nRuns = 0;
+    for (int i = 0; i < cnt; i++) {
+      final long vi = infoAt(s, 0, i);
+      final int info = Pages.readInfo(s, vi);
+      if ((info & OVERFLOW_BIT) != 0) {
+        final long first = s.get(LONG, vi + Pages.infoSize(info));
+        if (first + pagesOf(info) > r.limit) {
+          if (runs == null) {
+            runs = new int[cnt];
+          }
+          runs[nRuns++] = i;
+        }
+      }
+    }
+    if (!past && nRuns == 0) {
+      r.markClean.accept(pid);
+      r.lastClean = true;
+      return pid;
+    }
+    alloc.safePoint();
+    final long out = alloc.allocate(1);
+    final MemorySegment d = alloc.stage(out, 1);
+    MemorySegment.copy(s, 0, d, 0, pageSize);
+    boolean clean = out < r.limit;
+    for (int k = 0; k < nRuns; k++) {
+      final long vi = infoAt(s, 0, runs[k]);
+      final int info = Pages.readInfo(s, vi);
+      final long at = vi + Pages.infoSize(info);
+      final long first = s.get(LONG, at);
+      final int pages = pagesOf(info);
+      final long to = alloc.allocate(pages);
+      final MemorySegment run = alloc.stage(to, pages);
+      for (int j = 0; j < pages; j++) {
+        MemorySegment.copy(
+            file.segment(first + j), file.offset(first + j), run, (long) j << pageShift, pageSize);
+      }
+      d.set(LONG, at, to);
+      alloc.free(first, pages);
+      r.moved += pages;
+      r.movePages -= pages;
+      clean &= to + pages <= r.limit;
+    }
+    alloc.free(pid, 1);
+    r.moved++;
+    r.movePages--;
+    if (clean && r.scanLeaves) {
+      r.markClean.accept(out);
+    }
+    r.lastClean = clean;
+    return out;
+  }
+
+  /** Whether any of n leaves picked at random holds a value in overflow pages. */
+  boolean sampleOverflow(final long root, final int n, final java.util.Random rnd) {
+    if (root == 0) {
+      return false;
+    }
+    for (int k = 0; k < n; k++) {
+      long pid = root;
+      while (true) {
+        final MemorySegment s = file.segment(pid);
+        final long p = file.offset(pid);
+        final int cnt = Pages.count(s, p);
+        if (s.get(BYTE, p) == BRANCH) {
+          pid = Pages.branchChild(s, p, rnd.nextInt(cnt + 1) - 1);
+          continue;
+        }
+        for (int i = 0; i < cnt; i++) {
+          if ((Pages.readInfo(s, infoAt(s, p, i)) & OVERFLOW_BIT) != 0) {
+            return true;
+          }
+        }
+        break;
+      }
+    }
+    return false;
+  }
+
   /** Page and fill statistics of a tree, for space analysis. */
   public static final class TreeStats {
     public long leafPages;
