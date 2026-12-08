@@ -43,7 +43,21 @@ public final class BTree {
   public interface Alloc {
     long allocate(int pages);
 
+    /**
+     * Frees pages [pid, pid + pages), or, for a place in the blob log (see {@link
+     * BlobLog#BLOB_BIT}), the value of that many bytes there.
+     */
     void free(long pid, int pages);
+
+    /** Whether large values written through this go to the blob log, not to overflow pages. */
+    default boolean blobs() {
+      return false;
+    }
+
+    /** Appends a large value to the blob log and returns its place. */
+    default long appendBlob(final byte[] value) {
+      throw new UnsupportedOperationException();
+    }
 
     /**
      * Allocates n contiguous pages that end at or below limit, or returns -1 and allocates nothing:
@@ -79,6 +93,8 @@ public final class BTree {
   private final int pageSize;
   private final int pageShift;
   private final int maxInline;
+  // where the large values of some trees are kept, in place of overflow pages; null: nowhere
+  BlobLog blobs;
 
   public BTree(final PageFile file) {
     this.file = file;
@@ -264,6 +280,9 @@ public final class BTree {
 
   /** A value of len bytes whose first bytes are in pages overflow pages from firstPid. */
   byte[] readOverflow(final long firstPid, final int len, final int pages) {
+    if (BlobLog.isBlob(firstPid)) {
+      return blobs.read(firstPid, len);
+    }
     final byte[] out = new byte[len];
     final int inPages = Math.min(len, pages << pageShift);
     if (PREAD_LEAVES) {
@@ -383,7 +402,7 @@ public final class BTree {
         final long vi = infoAt(s, p, i);
         final int info = Pages.readInfo(s, vi);
         if ((info & OVERFLOW_BIT) != 0) {
-          alloc.free(s.get(LONG, vi + 5), pagesOf(info));
+          freeRun(alloc, s.get(LONG, vi + 5), info);
         }
       }
     }
@@ -564,7 +583,7 @@ public final class BTree {
       final int info = Pages.readInfo(s, vi);
       if ((info & OVERFLOW_BIT) != 0) {
         final long first = s.get(LONG, vi + Pages.infoSize(info));
-        if (first + pagesOf(info) > r.limit) {
+        if (!BlobLog.isBlob(first) && first + pagesOf(info) > r.limit) {
           if (runs == null) {
             runs = new int[cnt];
           }
@@ -647,7 +666,11 @@ public final class BTree {
           continue;
         }
         for (int i = 0; i < cnt; i++) {
-          if ((Pages.readInfo(s, infoAt(s, p, i)) & OVERFLOW_BIT) != 0) {
+          final long vi = infoAt(s, p, i);
+          final int info = Pages.readInfo(s, vi);
+          // values in the blob log take no pages
+          if ((info & OVERFLOW_BIT) != 0
+              && !BlobLog.isBlob(s.get(LONG, vi + Pages.infoSize(info)))) {
             return true;
           }
         }
@@ -662,6 +685,8 @@ public final class BTree {
     public long leafPages;
     public long branchPages;
     public long overflowPages;
+    public long blobValues;
+    public long blobBytes;
     public long entries;
     public long leafUsedBytes;
     public long branchUsedBytes;
@@ -724,11 +749,17 @@ public final class BTree {
     long used = HDR + Pages.prefixLen(s, p);
     for (int i = 0; i < cnt; i++) {
       final int klen = Pages.leafKeyLen(s, p, i);
-      final int info = Pages.readInfo(s, infoAt(s, p, i));
+      final long vi = infoAt(s, p, i);
+      final int info = Pages.readInfo(s, vi);
       if ((info & OVERFLOW_BIT) != 0) {
         final int len = info & LEN_MASK;
-        st.overflowPages += pagesOf(info);
-        st.overflowValueBytes += len - tailOf(info);
+        if (BlobLog.isBlob(s.get(LONG, vi + Pages.infoSize(info)))) {
+          st.blobValues++;
+          st.blobBytes += len;
+        } else {
+          st.overflowPages += pagesOf(info);
+          st.overflowValueBytes += len - tailOf(info);
+        }
       }
       used += LEAF_SLOT + cellBytes(klen, info);
     }
@@ -768,14 +799,22 @@ public final class BTree {
     return Pages.lenSize(klen) + klen + Pages.infoSize(info) + cellValueBytes(info);
   }
 
-  /** Value info of a new value of len bytes (overflow ones get theirs from writeOverflow). */
-  int newInfo(final int len) {
-    return len <= maxInline ? len : len | OVERFLOW_BIT | (tailInCell(len) ? TAIL_BIT : 0);
+  /**
+   * Value info of a new value of len bytes (overflow ones get theirs from writeOverflow); blob: a
+   * large one goes to the blob log, whole.
+   */
+  int newInfo(final int len, final boolean blob) {
+    return len <= maxInline ? len : len | OVERFLOW_BIT | (!blob && tailInCell(len) ? TAIL_BIT : 0);
   }
 
   /** Bytes of a new cell with a key suffix of klen bytes and a value of vlen bytes. */
-  int newCellBytes(final int klen, final int vlen) {
-    return cellBytes(klen, newInfo(vlen));
+  int newCellBytes(final int klen, final int vlen, final boolean blob) {
+    return cellBytes(klen, newInfo(vlen, blob));
+  }
+
+  /** Frees the overflow run or the blob of a value with that value info. */
+  private void freeRun(final Alloc alloc, final long first, final int info) {
+    alloc.free(first, BlobLog.isBlob(first) ? info & LEN_MASK : pagesOf(info));
   }
 
   /**
@@ -783,6 +822,10 @@ public final class BTree {
    * the value info.
    */
   int writeOverflow(final byte[] v, final Alloc alloc, final long[] pidOut) {
+    if (alloc.blobs()) {
+      pidOut[0] = alloc.appendBlob(v);
+      return v.length | OVERFLOW_BIT;
+    }
     final boolean tail = tailInCell(v.length);
     final int pages = tail ? v.length >>> pageShift : overflowPages(v.length);
     final long pid = alloc.allocate(pages);
@@ -939,7 +982,7 @@ public final class BTree {
     }
 
     int entrySize(final int klen, final int valueLen) {
-      return LEAF_SLOT + newCellBytes(klen, valueLen);
+      return LEAF_SLOT + newCellBytes(klen, valueLen, alloc.blobs());
     }
 
     void addExisting(final MemorySegment s, final long p, final int i) {
@@ -1107,7 +1150,7 @@ public final class BTree {
           changed = true;
           if (v != null) {
             plan(-1 - j, 0);
-            bytes += LEAF_SLOT + newCellBytes(k.length - pl, v.length);
+            bytes += LEAF_SLOT + newCellBytes(k.length - pl, v.length, alloc.blobs());
           }
           i = pos + 1;
         } else {
@@ -1119,7 +1162,7 @@ public final class BTree {
               return applyLeafGeneral(pid, s, p, ops, lo, hi);
             }
             plan(-1 - j, 0);
-            bytes += LEAF_SLOT + newCellBytes(k.length - pl, v.length);
+            bytes += LEAF_SLOT + newCellBytes(k.length - pl, v.length, alloc.blobs());
           }
         }
       }
@@ -1214,7 +1257,7 @@ public final class BTree {
         final byte[] v) {
       final boolean ovf = v.length > maxInline;
       final int slen = k.length - pl;
-      final int cell = below - newCellBytes(slen, v.length);
+      final int cell = below - newCellBytes(slen, v.length, alloc.blobs());
       final long c = q + cell;
       final long kat = c + Pages.writeLen(d, c, slen);
       MemorySegment.copy(k, pl, d, BYTE, kat, slen);
@@ -1313,7 +1356,7 @@ public final class BTree {
     /** Frees the overflow run of a value, given the offset of its value info. */
     private void freeOverflow(final MemorySegment s, final long vi, final int info) {
       if ((info & OVERFLOW_BIT) != 0) {
-        alloc.free(s.get(LONG, vi + 5), pagesOf(info));
+        freeRun(alloc, s.get(LONG, vi + 5), info);
       }
     }
 

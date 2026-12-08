@@ -294,19 +294,19 @@ public final class PageFile implements AutoCloseable {
   }
 
   private static final java.lang.foreign.Linker LINKER = java.lang.foreign.Linker.nativeLinker();
-  private static final java.lang.invoke.MethodHandle OPEN =
+  static final java.lang.invoke.MethodHandle OPEN =
       LINKER.downcallHandle(
           LINKER.defaultLookup().find("open").orElseThrow(),
           java.lang.foreign.FunctionDescriptor.of(
               java.lang.foreign.ValueLayout.JAVA_INT,
               java.lang.foreign.ValueLayout.ADDRESS,
               java.lang.foreign.ValueLayout.JAVA_INT));
-  private static final java.lang.invoke.MethodHandle CLOSE =
+  static final java.lang.invoke.MethodHandle CLOSE =
       LINKER.downcallHandle(
           LINKER.defaultLookup().find("close").orElseThrow(),
           java.lang.foreign.FunctionDescriptor.of(
               java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_INT));
-  private static final java.lang.invoke.MethodHandle PREAD =
+  static final java.lang.invoke.MethodHandle PREAD =
       LINKER.downcallHandle(
           LINKER.defaultLookup().find("pread").orElseThrow(),
           java.lang.foreign.FunctionDescriptor.of(
@@ -317,7 +317,7 @@ public final class PageFile implements AutoCloseable {
               java.lang.foreign.ValueLayout.JAVA_LONG));
 
   // fallocate(fd, mode, offset, len): Linux only; absent elsewhere, where free pages stay allocated
-  private static final java.lang.invoke.MethodHandle FALLOCATE =
+  static final java.lang.invoke.MethodHandle FALLOCATE =
       LINKER
           .defaultLookup()
           .find("fallocate")
@@ -332,9 +332,9 @@ public final class PageFile implements AutoCloseable {
                           java.lang.foreign.ValueLayout.JAVA_LONG,
                           java.lang.foreign.ValueLayout.JAVA_LONG)))
           .orElse(null);
-  private static final int FALLOC_FL_KEEP_SIZE = 0x01;
-  private static final int FALLOC_FL_PUNCH_HOLE = 0x02;
-  private static final int O_RDWR = 2;
+  static final int FALLOC_FL_KEEP_SIZE = 0x01;
+  static final int FALLOC_FL_PUNCH_HOLE = 0x02;
+  static final int O_RDWR = 2;
 
   // read-write descriptors per chunk, opened for punching holes. Guarded by punchLock.
   private final Object punchLock = new Object();

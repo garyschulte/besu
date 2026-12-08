@@ -68,6 +68,13 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
     // trie nodes: branch nodes drop the RLP headers of their child hashes and empty children
     // (-Dpagestore.packTrie=false keeps them), fixed when the tree is created as well
     final boolean packTrie = Boolean.parseBoolean(System.getProperty("pagestore.packTrie", "true"));
+    // The segments whose data is written once (chain data, trie logs) keep the values too large
+    // for a leaf in append-only files, not in pages (-Dpagestore.blobLog=false keeps them in
+    // overflow pages). So does bytecode, written once as well (-Dpagestore.blobCode=false).
+    // Either may change from one start to the next: values already written stay where they are.
+    final boolean blobLog = Boolean.parseBoolean(System.getProperty("pagestore.blobLog", "true"));
+    final boolean blobCode =
+        blobLog && Boolean.parseBoolean(System.getProperty("pagestore.blobCode", "true"));
     this.store =
         PageStore.open(
             dir,
@@ -83,6 +90,10 @@ public class PageStoreKeyValueStorage implements SnappableKeyValueStorage {
                 .toList(),
             segments.stream()
                 .filter(s -> packTrie && isTrie(s))
+                .map(SegmentIdentifier::getId)
+                .toList(),
+            segments.stream()
+                .filter(s -> (blobLog && s.containsStaticData()) || (blobCode && isCode(s)))
                 .map(SegmentIdentifier::getId)
                 .toList());
     for (final SegmentIdentifier s : segments) {

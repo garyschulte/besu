@@ -113,6 +113,8 @@ tasks.register('bench', JavaExec) {
 tasks.named('test') {
   systemProperty 'pagestore.stageFlushPages', '16'
   systemProperty 'pagestore.shrinkMaxReadsPerSecond', '0'
+  // small blob files, so that the tests roll and delete them
+  systemProperty 'pagestore.blobFileMB', '1'
   // key filters on every test tree, small enough to give false positives as well
   systemProperty 'pagestore.filterTrees', '01,02,03'
   systemProperty 'pagestore.filterKeys', '2000'

@@ -58,13 +58,119 @@ class PageStoreModelTest {
   private static final List<byte[]> TREES = List.of(new byte[] {1}, new byte[] {2}, new byte[] {3});
 
   private PageStore open(final int pageSize) {
-    // tree 2 is compressed and tree 1 uses the trie-node codec: the model test covers both
+    // tree 2 is compressed and tree 1 uses the trie-node codec: the model test covers both. Tree
+    // 2 keeps its large values in the blob log, the others in overflow pages.
+    return open(pageSize, List.of(TREES.get(2)));
+  }
+
+  private PageStore open(final int pageSize, final List<byte[]> blobTrees) {
     return PageStore.open(
         dir,
         new PageStore.Config(pageSize, false, 1L << 20, 60_000),
         TREES,
         List.of(TREES.get(2)),
-        List.of(TREES.get(1)));
+        List.of(TREES.get(1)),
+        blobTrees);
+  }
+
+  private long blobFileBytes() throws java.io.IOException {
+    try (var s = java.nio.file.Files.list(dir)) {
+      return s.filter(
+              p -> {
+                final String n = p.getFileName().toString();
+                return n.startsWith("data.blobs.") && !n.startsWith("data.blobs.meta");
+              })
+          .mapToLong(p -> p.toFile().length())
+          .sum();
+    }
+  }
+
+  @Test
+  void largeValuesOfABlobTreeGoToTheBlobLogAndGiveTheirFilesBackAsTheyAgeOut() throws Exception {
+    // (the tests run with blob files of 1 MB, see build.gradle)
+    PageStore store = open(4096);
+    final Random r = new Random(11);
+    final TreeMap<Key, byte[]> model = new TreeMap<>();
+    final long pagesBefore = store.pageCount();
+    // like trie logs: one large value a block, the oldest dropped once 20 are kept
+    for (int block = 0; block < 200; block++) {
+      final Batch b = new Batch(TREES.size());
+      final byte[] k = new byte[] {(byte) (block >> 8), (byte) block};
+      final byte[] v = new byte[60_000 + r.nextInt(60_000)];
+      r.nextBytes(v);
+      b.put(2, k, v);
+      model.put(new Key(k), v);
+      if (block >= 20) {
+        final byte[] old = new byte[] {(byte) ((block - 20) >> 8), (byte) (block - 20)};
+        b.delete(2, old);
+        model.remove(new Key(old));
+      }
+      store.commit(b);
+      if (block % 3 == 0) {
+        store.checkpointSync();
+      }
+      if (block == 100) {
+        // a crash: the values appended since the last checkpoint come back from the WAL
+        simulateCrash(store);
+        store = open(4096);
+        verifyTree(store, 2, model);
+      }
+    }
+    for (int i = 0; i < 4; i++) {
+      store.checkpointSync();
+    }
+    verifyTree(store, 2, model);
+    final long live = model.values().stream().mapToLong(v -> v.length).sum();
+    // (the tree's codec adds a byte to each value it cannot compress)
+    assertThat(store.blobBytes()).isBetween(live, live + model.size());
+    // the page file holds the keys only: the 200 values, of 22 pages on average, never went in
+    assertThat(store.pageCount() - pagesBefore).isLessThan(1000);
+    // files whose values all aged out are gone: about 2 MB in use, in files of 1 MB
+    assertThat(store.blobFiles()).isLessThanOrEqualTo(5);
+    assertThat(blobFileBytes()).isLessThan(6L << 20);
+    store.close();
+    store = open(4096);
+    verifyTree(store, 2, model);
+    assertThat(store.blobBytes()).isBetween(live, live + model.size());
+    store.close();
+  }
+
+  @Test
+  void aTreeHoldsLargeValuesOfBothKindsAfterBlobsAreTurnedOn() throws Exception {
+    PageStore store = open(4096, List.of());
+    final Random r = new Random(12);
+    final TreeMap<Key, byte[]> model = new TreeMap<>();
+    for (int round = 0; round < 6; round++) {
+      if (round == 3) {
+        store.close();
+        store = open(4096);
+      }
+      final Batch b = new Batch(TREES.size());
+      for (int i = 0; i < 300; i++) {
+        final byte[] k = new byte[8];
+        r.nextBytes(k);
+        k[0] = (byte) (i % 50); // rewrites and deletes of earlier keys too
+        k[1] = 0;
+        final byte[] key = Arrays.copyOf(k, 2);
+        if (i % 7 == 0) {
+          b.delete(2, key);
+          model.remove(new Key(key));
+        } else {
+          final byte[] v = new byte[i % 3 == 0 ? 20 : 5000 + r.nextInt(20000)];
+          r.nextBytes(v);
+          b.put(2, key, v);
+          model.put(new Key(key), v);
+        }
+      }
+      store.commit(b);
+      store.checkpointSync();
+      verifyTree(store, 2, model);
+    }
+    assertThat(store.blobBytes()).isPositive();
+    store.close();
+    store = open(4096, List.of());
+    verifyTree(store, 2, model);
+    store.close();
   }
 
   private static byte[] randomKey(final Random r) {

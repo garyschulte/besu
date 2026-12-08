@@ -54,7 +54,7 @@ public final class PageStore implements AutoCloseable {
   // 2: a flags byte per tree; 3: 4-byte leaf slots, key and value lengths in the cells;
   // 4: a separator prefix per branch page (format 3 branch pages read as having none);
   // 5: a codec per tree (0 none, 1 general, 2 trie nodes) where the flag byte was 0 or 1
-  private static final int FORMAT = 5;
+  private static final int FORMAT = 6;
   private static final int MIN_FORMAT = 3;
   private static final String DATA_FILE = "data.pages";
 
@@ -187,6 +187,9 @@ public final class PageStore implements AutoCloseable {
   private final List<Thread> filterBuilders = new ArrayList<>();
   // per tree: values carry a ValueCodec header, compressed when worth it
   private byte[] encoded; // ValueCodec per tree
+  // large values kept outside the page file, and per tree whether its new ones go there
+  private final BlobLog blobs;
+  private final boolean[] blobTree;
   private final Supplier<Roots> currentSupplier = () -> this.current;
   private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -266,7 +269,8 @@ public final class PageStore implements AutoCloseable {
       final Config config,
       final List<byte[]> wantedTrees,
       final List<byte[]> compressedTrees,
-      final List<byte[]> trieTrees) {
+      final List<byte[]> trieTrees,
+      final List<byte[]> blobTrees) {
     this.dir = dir;
     this.config = config;
     try {
@@ -282,6 +286,8 @@ public final class PageStore implements AutoCloseable {
     this.wal = new Wal(dir, config.fsyncWal());
 
     final Meta meta = readMeta();
+    this.blobs = new BlobLog(dir, meta == null ? -1 : meta.checkpointSeq);
+    btree.blobs = blobs;
     final long[] roots;
     if (meta == null) {
       treeIds = new ArrayList<>();
@@ -329,6 +335,13 @@ public final class PageStore implements AutoCloseable {
       }
     }
     current = new Roots(current.version, current.seq, current.applied, r, NO_RUNS, NO_RUNS);
+    // unlike a tree's encoding, this may change from one open to the next: a tree may hold large
+    // values of either kind
+    blobTree = new boolean[treeIds.size()];
+    for (int t = 0; t < blobTree.length; t++) {
+      final byte[] id = treeIds.get(t);
+      blobTree[t] = blobTrees.stream().anyMatch(c -> Arrays.equals(c, id));
+    }
     bulkLoads = new java.util.concurrent.atomic.AtomicIntegerArray(treeIds.size());
     wal.open(Math.max(metaWalSeq, lastWalSeq() + 1));
     replay();
@@ -1080,7 +1093,7 @@ public final class PageStore implements AutoCloseable {
   }
 
   public static PageStore open(final Path dir, final Config config, final List<byte[]> trees) {
-    return new PageStore(dir, config, trees, List.of(), List.of());
+    return new PageStore(dir, config, trees, List.of(), List.of(), List.of());
   }
 
   /** Opens the store; values of new trees listed in compressedTrees are compressed. */
@@ -1099,7 +1112,30 @@ public final class PageStore implements AutoCloseable {
       final List<byte[]> trees,
       final List<byte[]> compressedTrees,
       final List<byte[]> trieTrees) {
-    return new PageStore(dir, config, trees, compressedTrees, trieTrees);
+    return new PageStore(dir, config, trees, compressedTrees, trieTrees, List.of());
+  }
+
+  /**
+   * Opens the store; large values written to the trees listed in blobTrees from now on are kept in
+   * the blob log (see {@link BlobLog}) instead of overflow pages.
+   */
+  public static PageStore open(
+      final Path dir,
+      final Config config,
+      final List<byte[]> trees,
+      final List<byte[]> compressedTrees,
+      final List<byte[]> trieTrees,
+      final List<byte[]> blobTrees) {
+    return new PageStore(dir, config, trees, compressedTrees, trieTrees, blobTrees);
+  }
+
+  /** Bytes of the values in the blob log, and the files they are in. For tests and gauges. */
+  long blobBytes() {
+    return blobs.liveBytes();
+  }
+
+  int blobFiles() {
+    return blobs.fileCount();
   }
 
   public boolean isCompressed(final int tree) {
@@ -1333,6 +1369,23 @@ public final class PageStore implements AutoCloseable {
     private final Staging stage;
     // non-null: frees are collected, for a version not known yet
     private final Frees deferred;
+    // the tree being written, where its large values go to the blob log; else -1
+    private int blobsOf = -1;
+
+    /** Before the writes to a tree: where its large values go. */
+    void writing(final int tree) {
+      blobsOf = tree >= 0 && blobTree[tree] ? tree : -1;
+    }
+
+    @Override
+    public boolean blobs() {
+      return blobsOf >= 0;
+    }
+
+    @Override
+    public long appendBlob(final byte[] value) {
+      return blobs.append(value);
+    }
 
     VersionAlloc(final long version) {
       this(version, staging);
@@ -1404,8 +1457,17 @@ public final class PageStore implements AutoCloseable {
         return;
       }
       synchronized (free) {
-        free.free(pid, pages, captured, version);
+        freeAt(pid, pages, version);
       }
+    }
+  }
+
+  /** Frees pages, or a value in the blob log, at the current epoch. Under the free lock. */
+  private void freeAt(final long pid, final int count, final long version) {
+    if (BlobLog.isBlob(pid)) {
+      blobs.free(pid, count, captured, version);
+    } else {
+      free.free(pid, count, captured, version);
     }
   }
 
@@ -1625,7 +1687,9 @@ public final class PageStore implements AutoCloseable {
 
   private void promote() {
     synchronized (free) {
-      free.promote(completed, readers.minVersion());
+      final long minReader = readers.minVersion();
+      free.promote(completed, minReader);
+      blobs.promote(completed, minReader);
     }
   }
 
@@ -1813,7 +1877,7 @@ public final class PageStore implements AutoCloseable {
             @Override
             public void free(final long pid, final int pages) {
               synchronized (free) {
-                free.free(pid, pages, captured, 0);
+                freeAt(pid, pages, 0);
               }
             }
 
@@ -2314,6 +2378,7 @@ public final class PageStore implements AutoCloseable {
       for (int t = 0; t < frozen.frozen.length; t++) {
         if (frozen.frozen[t] != null) {
           // the grafts first: the runs hold no key of theirs but newer ones
+          alloc.writing(t);
           for (int i = 0; i < frozen.frozen[t].graftCount(); i++) {
             roots[t] = applyGraft(roots[t], frozen.frozen[t].graft(i), alloc, grafts);
           }
@@ -2322,6 +2387,7 @@ public final class PageStore implements AutoCloseable {
           roots[t] = applyWithReadAhead(roots[t], merged, alloc);
         }
       }
+      alloc.writing(-1);
       final long limit = relocateLimit;
       if (relocate && limit > 0 && bulkLoadsOpen.get() == 0) {
         // the walk reads the pages the apply wrote
@@ -2330,6 +2396,8 @@ public final class PageStore implements AutoCloseable {
       }
     } finally {
       applyStaging.flush();
+      // before the roots that refer to them are published
+      blobs.flush();
       // before the free pages are persisted below
       alloc.done();
     }
@@ -2347,10 +2415,13 @@ public final class PageStore implements AutoCloseable {
     final long nextPid;
     final long seq;
     final long pages;
+    final BlobLog.State blobState;
     synchronized (free) {
       for (int i = 0; i < frees.n; i++) {
-        free.free(frees.pids[i], frees.counts[i], captured, version);
+        freeAt(frees.pids[i], frees.counts[i], version);
       }
+      // with the values this checkpoint's trees refer to, and without the ones just freed
+      blobState = blobs.inUse() ? blobs.snapshot() : null;
       if (lastFreelistPid != 0) {
         free.freeReserved(lastFreelistPid, lastFreelistPages, captured);
       }
@@ -2405,6 +2476,11 @@ public final class PageStore implements AutoCloseable {
           try {
             final long t3 = System.nanoTime();
             final int chunks = file.sync();
+            if (blobState != null) {
+              // the values first, then what the meta page relies on to find them
+              blobs.sync();
+              blobs.writeState(seq, blobState);
+            }
             final long t4 = System.nanoTime();
             writeMeta(seq, applied, roots, nextPid, flPid, flPages, words.length, walSeq);
             LOG.info(
@@ -2767,6 +2843,7 @@ public final class PageStore implements AutoCloseable {
         prefetcher.shutdown();
       }
       wal.close();
+      blobs.close();
       file.close();
     } finally {
       writeLock.unlock();
