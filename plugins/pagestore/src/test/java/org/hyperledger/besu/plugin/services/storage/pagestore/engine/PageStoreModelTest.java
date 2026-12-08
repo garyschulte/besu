@@ -969,6 +969,8 @@ class PageStoreModelTest {
       b.put(1, new byte[] {(byte) checks}, new byte[] {1});
       store.commit(b);
       store.checkpointSyncRelocating();
+      // the free-page bitmaps the checkpoints write meanwhile do not grow the file
+      assertThat(store.pageCount()).isLessThanOrEqualTo(before);
       if (checks == 20) {
         // the pages the pinned reader reaches are not cut while it is open
         assertThat(store.shrinkTarget()).isEqualTo(target);

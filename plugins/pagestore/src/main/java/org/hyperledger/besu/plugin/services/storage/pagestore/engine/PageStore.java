@@ -464,6 +464,18 @@ public final class PageStore implements AutoCloseable {
     t.start();
   }
 
+  /** Pages of a free-page bitmap over nextPid pages. */
+  private int bitmapPages(final long nextPid) {
+    final int ps = config.pageSize();
+    return (int) (((nextPid + 63) / 64 * 8 + ps - 1) / ps);
+  }
+
+  /** Pages of a run for free-page bitmaps: room for the file to grow by an eighth. */
+  private int bitmapCapacity(final long nextPid) {
+    final long n = bitmapPages(nextPid);
+    return (int) (n + n / 8 + 1);
+  }
+
   private static double gib(final long pages, final int pageSize) {
     return pages * (double) pageSize / (1L << 30);
   }
@@ -623,7 +635,7 @@ public final class PageStore implements AutoCloseable {
         scan[t] = btree.sampleOverflow(v.roots.roots[t], 64, rnd);
       }
     }
-    final long bitmapPages = ((next + 63) / 64 * 8 + ps - 1) / ps;
+    final long bitmapPages = bitmapCapacity(next);
     // the pages just below the cut are kept for the free-page bitmaps the checkpoints write
     // meanwhile: a bitmap is one run of pages, and the free pages below may be too scattered for it
     final long fenceAt = target - Math.min(target / 4, (BITMAP_RUNS + 1) * bitmapPages);
@@ -774,7 +786,9 @@ public final class PageStore implements AutoCloseable {
     relocatedPages.addAndGet(r.moved);
     relocateLeavesRead.addAndGet(r.leavesRead);
     if (SHRINK_MAX_MBPS > 0) {
-      final long bytes = (r.moved + r.leavesRead) * (long) config.pageSize();
+      // the pages moved and the leaves read, and the free-page bitmap the checkpoint writes
+      final long pages = r.moved + r.leavesRead + lastFreelistPages;
+      final long bytes = pages * config.pageSize();
       relocateNotBefore = System.nanoTime() + bytes * 1_000L / SHRINK_MAX_MBPS;
     }
     if (all) {
@@ -2277,11 +2291,16 @@ public final class PageStore implements AutoCloseable {
       // Sized for a bitmap over every page there is now. The pages come from the free space
       // before the snapshot below, so they are not among the free pages they describe; taking
       // them at the end of the file instead would grow it by the whole bitmap every checkpoint.
-      final long bytes = (free.nextPid() + 63) / 64 * 8;
-      final int fl = (int) ((bytes + config.pageSize() - 1) / config.pageSize());
-      // an earlier bitmap's pages, kept for this once they may be reused
-      long flAt = free.allocateReserved(fl);
+      // An earlier bitmap's run, kept for this once it may be reused, is taken whole; a new run
+      // has room for the file to grow, so that the runs go on fitting the bitmaps after it,
+      // which matters while a shrink fences off the free pages they would otherwise take.
+      final int need = bitmapPages(free.nextPid());
+      final int roomy = bitmapCapacity(free.nextPid());
+      final int[] got = new int[1];
+      long flAt = free.allocateReserved(need, roomy, got);
+      int fl = got[0];
       if (flAt < 0) {
+        fl = roomy;
         flAt = free.allocate(fl);
       }
       words = free.snapshotAllFree();

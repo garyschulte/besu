@@ -200,19 +200,23 @@ final class FreeSpace {
   }
 
   /**
-   * Allocates n contiguous pages from a run kept by {@link #freeReserved}, or returns -1. What the
-   * run has beyond n becomes reusable.
+   * Allocates a run kept by {@link #freeReserved} of at least n pages, or returns -1, with its
+   * length in out[0]. The run is taken whole, so that it fits the next bitmap too, which may be a
+   * little larger; only what is beyond keep pages, where it is much larger, becomes reusable.
    */
-  long allocateReserved(final int n) {
+  long allocateReserved(final int n, final int keep, final int[] out) {
     for (final java.util.Iterator<long[]> it = reservedRuns.iterator(); it.hasNext(); ) {
       final long[] r = it.next();
       if (r[1] >= n) {
         it.remove();
         final int st = (int) r[0];
-        if (r[1] > n) {
-          release(st + n, (int) (r[1] - n));
+        int len = (int) r[1];
+        if (len > 2L * keep) {
+          release(st + keep, len - keep);
+          len = keep;
         }
-        bornSinceCapture.set(st, st + n);
+        bornSinceCapture.set(st, st + len);
+        out[0] = len;
         return st;
       }
     }
@@ -292,10 +296,11 @@ final class FreeSpace {
       reusablePages -= n;
       fencedPages += n;
     }
-    // runs kept for the bitmap past the fence would put the bitmap there
+    // runs kept for the bitmap past the fence would put the bitmap there, and runs too small for
+    // it would leave it none
     for (final java.util.Iterator<long[]> it = reservedRuns.iterator(); it.hasNext(); ) {
       final long[] r = it.next();
-      if (r[0] + r[1] > at) {
+      if (r[0] + r[1] > at || r[1] < bitmapPages) {
         it.remove();
         addFree((int) r[0], (int) r[1]);
       }
