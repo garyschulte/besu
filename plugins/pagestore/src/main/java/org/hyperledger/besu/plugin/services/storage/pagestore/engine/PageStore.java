@@ -356,13 +356,13 @@ public final class PageStore implements AutoCloseable {
   private static final int SHRINK_MARGIN_PERCENT =
       Integer.getInteger("pagestore.shrinkMarginPercent", 5);
   private static final long SHRINK_MOVE_PAGES = Long.getLong("pagestore.shrinkMovePages", 8192);
-  // The moves run only while the store is idle, in checkpoints of their own: one starts after
-  // SHRINK_IDLE_MILLIS with at most SHRINK_IDLE_OPS reads and commits, and stops moving once
-  // SHRINK_BUSY_OPS more come in, so that block processing, building and sync go first.
+  // The moves run only while the store is not busy, in checkpoints of their own. Busy is a rate:
+  // more than SHRINK_BUSY_OPS reads and commits within SHRINK_WINDOW_MILLIS, as block processing,
+  // building or sync do, while a trickle (a transaction pool checking accounts, RPC) is not. A
+  // move starts after SHRINK_IDLE_MILLIS without a busy window and stops in the first busy one.
   private static final long SHRINK_IDLE_MILLIS = Long.getLong("pagestore.shrinkIdleMillis", 1000);
-  private static final long SHRINK_IDLE_OPS = Long.getLong("pagestore.shrinkIdleOps", 16);
-  private static final long SHRINK_BUSY_OPS = Long.getLong("pagestore.shrinkBusyOps", 16);
-  private static final long SHRINK_POLL_MILLIS = 100;
+  private static final long SHRINK_BUSY_OPS = Long.getLong("pagestore.shrinkBusyOps", 500);
+  private static final long SHRINK_WINDOW_MILLIS = 100;
   private static final long SHRINK_READ_LEAVES = Long.getLong("pagestore.shrinkReadLeaves", 16384);
   // checks in a row that find every tree below the target and pages past it still in use, before
   // the leaves of one more tree are read for overflow runs
@@ -398,6 +398,7 @@ public final class PageStore implements AutoCloseable {
   private long nextShrinkAttempt;
   private int shrinkStalls;
   private long lastShrinkLog;
+  private long lastShrinkLogOps;
 
   /**
    * Starts the thread that shrinks the page file when much of it is free: it picks a target length,
@@ -425,16 +426,15 @@ public final class PageStore implements AutoCloseable {
                     nextCheck = now + SHRINK_CHECK_SECONDS * 1_000_000_000L;
                   }
                   final long ops = foregroundOps.sum();
-                  if (ops - opsAt > SHRINK_IDLE_OPS) {
+                  if (ops - opsAt > SHRINK_BUSY_OPS) {
                     quietSince = now;
-                    opsAt = ops;
                   } else if (relocateLimit > 0
                       && now - quietSince >= SHRINK_IDLE_MILLIS * 1_000_000L) {
+                    // one move after the other while it stays quiet
                     relocateSlice();
-                    quietSince = System.nanoTime();
-                    opsAt = foregroundOps.sum();
                   }
-                  Thread.sleep(SHRINK_POLL_MILLIS);
+                  opsAt = ops;
+                  Thread.sleep(SHRINK_WINDOW_MILLIS);
                 }
               } catch (final InterruptedException e) {
                 // closing
@@ -507,11 +507,16 @@ public final class PageStore implements AutoCloseable {
       return;
     }
     if (System.nanoTime() - lastShrinkLog > 600_000_000_000L) {
-      lastShrinkLog = System.nanoTime();
+      final long now = System.nanoTime();
+      final long ops = foregroundOps.sum();
+      final long rate =
+          (ops - lastShrinkLogOps) * 1_000_000_000L / Math.max(1, now - lastShrinkLog);
+      lastShrinkLog = now;
+      lastShrinkLogOps = ops;
       LOG.info(
           "shrinking the page file to {} GiB: {} GiB past it still in use, {} GiB freed and waiting"
               + " for readers, {} GiB free; moved {} pages so far in {} idle slices ({} cut short"
-              + " by reads or commits), {} handed out past it",
+              + " by reads or commits), {} handed out past it; {} reads and commits a second",
           String.format("%.1f", gib(cut, ps)),
           String.format("%.2f", gib(inUse, ps)),
           String.format("%.2f", gib(pendingPast, ps)),
@@ -519,7 +524,8 @@ public final class PageStore implements AutoCloseable {
           relocatedPages.get(),
           relocateSlices.get(),
           relocatePreempted.get(),
-          spilled);
+          spilled,
+          rate);
     }
     if (inUse > 0 && cleanGen == scanGen) {
       // every tree lies below the target, as far as the walk reads them, yet pages past it are in
@@ -619,6 +625,7 @@ public final class PageStore implements AutoCloseable {
     shrinkStalls = 0;
     shrinkStarted = System.nanoTime();
     lastShrinkLog = shrinkStarted;
+    lastShrinkLogOps = foregroundOps.sum();
     scanLeaves = scan;
     scanGen++;
     shrinkCut = target;
@@ -715,8 +722,20 @@ public final class PageStore implements AutoCloseable {
                 free.markClean(pid);
               }
             });
-    final long opsAtStart = foregroundOps.sum();
-    r.preempt = () -> foregroundOps.sum() - opsAtStart > SHRINK_BUSY_OPS;
+    final long[] window = {System.nanoTime(), foregroundOps.sum()};
+    r.preempt =
+        () -> {
+          final long ops = foregroundOps.sum();
+          if (ops - window[1] > SHRINK_BUSY_OPS) {
+            return true;
+          }
+          final long now = System.nanoTime();
+          if (now - window[0] >= SHRINK_WINDOW_MILLIS * 1_000_000L) {
+            window[0] = now;
+            window[1] = ops;
+          }
+          return false;
+        };
     boolean all = true;
     final int n = roots.length;
     for (int k = 0; k < n; k++) {

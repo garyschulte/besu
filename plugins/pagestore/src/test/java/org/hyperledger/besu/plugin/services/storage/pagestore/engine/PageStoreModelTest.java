@@ -1042,7 +1042,7 @@ class PageStoreModelTest {
     }
     final long used = store.pageCount() - store.reusablePageCount();
     assertThat(store.startShrink(used + used / 10)).isTrue();
-    // a busy reader: each shrink checkpoint stops early
+    // a busy reader, far above the busy rate: each shrink checkpoint stops early
     final java.util.concurrent.atomic.AtomicBoolean stop =
         new java.util.concurrent.atomic.AtomicBoolean();
     final byte[] probe = keep.get(keep.size() - 1);
