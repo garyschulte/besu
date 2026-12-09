@@ -749,6 +749,37 @@ public final class BTree {
     int pageSizeHint;
   }
 
+  /**
+   * Reads every branch page of the tree at root through the mapping and returns how many there are,
+   * or fewer if stop turned true. The kernel keeps a mapped page it saw read since it last looked,
+   * so a tree walked often enough keeps its branches in memory, and a read of it waits for the disk
+   * only at its leaf. The root must be of a pinned state.
+   */
+  long touchBranches(final long root, final java.util.function.BooleanSupplier stop) {
+    return root == 0 ? 0 : touchBranches(root, measuredHeight(root), stop);
+  }
+
+  private long touchBranches(
+      final long pid, final int depth, final java.util.function.BooleanSupplier stop) {
+    if (depth <= 1 || stop.getAsBoolean()) {
+      return 0;
+    }
+    final MemorySegment s = file.segment(pid);
+    final long p = file.offset(pid);
+    if (s.get(BYTE, p) != BRANCH) {
+      return 0;
+    }
+    long n = 1;
+    if (depth > 2) {
+      // the children are branches too; those of a branch above the leaves are not read
+      final int cnt = Pages.count(s, p);
+      for (int i = -1; i < cnt; i++) {
+        n += touchBranches(Pages.branchChild(s, p, i), depth - 1, stop);
+      }
+    }
+    return n;
+  }
+
   public TreeStats analyze(final long root) {
     final TreeStats st = new TreeStats();
     st.pageSizeHint = pageSize;

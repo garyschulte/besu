@@ -474,6 +474,8 @@ class PageStoreModelTest {
     final long branches = Long.parseLong(m.group(2).replace(",", ""));
     assertThat(leaves).as(stats).isGreaterThan(1000);
     assertThat(branches * 50).as(stats).isLessThan(leaves);
+    // the walk that keeps branches in memory reaches each of them, and no leaf
+    assertThat(store.touchBranches(0)).isEqualTo(branches);
     store.close();
   }
 

@@ -378,6 +378,7 @@ public final class PageStore implements AutoCloseable {
     buildFilters();
     startTrimmer();
     startShrinker();
+    startBranchKeeper();
   }
 
   // seconds between passes that give the disk blocks of free pages back (0: never), the free runs
@@ -427,6 +428,11 @@ public final class PageStore implements AutoCloseable {
       Long.getLong("pagestore.shrinkSettleMinutes", 15);
   private static final int BITMAP_RUNS = 3;
   private volatile Thread shrinker;
+  // How often the branch pages of the trees named by -Dpagestore.keepBranchTrees are read through
+  // the mapping so that the kernel keeps them in memory (0: never).
+  private static final long KEEP_BRANCHES_SECONDS =
+      Long.getLong("pagestore.keepBranchesSeconds", 0);
+  private volatile Thread branchKeeper;
   // reads and commits from callers: what the shrink makes way for
   private final java.util.concurrent.atomic.LongAdder foregroundOps =
       new java.util.concurrent.atomic.LongAdder();
@@ -907,6 +913,81 @@ public final class PageStore implements AutoCloseable {
   }
 
   /**
+   * Starts the thread that reads the branch pages of the trees named by -Dpagestore.keepBranchTrees
+   * (comma separated hex ids, default 06,08,09: the flat accounts, the flat storage and the trie
+   * nodes) every -Dpagestore.keepBranchesSeconds. Branches are read through the mapping, and the
+   * kernel drops mapped pages nothing read for a while when leaves read since fill the memory; a
+   * point read then waits for the disk at a branch as well as at its leaf. A pass over branches in
+   * memory takes milliseconds.
+   */
+  private void startBranchKeeper() {
+    if (KEEP_BRANCHES_SECONDS <= 0) {
+      return;
+    }
+    final List<Integer> trees = new ArrayList<>();
+    for (final String hex :
+        System.getProperty("pagestore.keepBranchTrees", "06,08,09").split(",")) {
+      if (!hex.isBlank()) {
+        final int t = indexOf(java.util.HexFormat.of().parseHex(hex.trim()));
+        if (t >= 0) {
+          trees.add(t);
+        }
+      }
+    }
+    if (trees.isEmpty()) {
+      return;
+    }
+    final Thread t =
+        new Thread(
+            () -> {
+              try {
+                long passes = 0;
+                long slowestMs = 0;
+                long reported = System.nanoTime();
+                while (!closed.get()) {
+                  final long t0 = System.nanoTime();
+                  long pages = 0;
+                  for (final int tree : trees) {
+                    pages += touchBranches(tree);
+                  }
+                  final long ms = (System.nanoTime() - t0) / 1_000_000;
+                  slowestMs = Math.max(slowestMs, ms);
+                  if (passes++ == 0 || System.nanoTime() - reported >= 600_000_000_000L) {
+                    LOG.info(
+                        "branch pages kept in memory: {} pages ({} MB) read in {} ms; {} passes so"
+                            + " far, the slowest since the last report took {} ms",
+                        pages,
+                        pages * file.pageSize() >> 20,
+                        ms,
+                        passes,
+                        slowestMs);
+                    slowestMs = 0;
+                    reported = System.nanoTime();
+                  }
+                  Thread.sleep(KEEP_BRANCHES_SECONDS * 1000);
+                }
+              } catch (final InterruptedException e) {
+                // closing
+              } catch (final RuntimeException e) {
+                if (!closed.get()) {
+                  LOG.warn("keeping branch pages in memory stopped: {}", e.toString());
+                }
+              }
+            },
+            "pagestore-branches");
+    t.setDaemon(true);
+    branchKeeper = t;
+    t.start();
+  }
+
+  /** Reads the branch pages of a tree through the mapping; returns how many it has. */
+  long touchBranches(final int tree) {
+    try (View v = view()) {
+      return btree.touchBranches(v.roots.roots[tree], closed::get);
+    }
+  }
+
+  /**
    * Starts the thread that punches holes in the page file where pages are free, so that free space
    * a sync left scattered over the file stops taking disk space. A punched page reads as zeros and
    * gets its blocks back when it is written again; only reusable pages, which no reader or durable
@@ -1016,6 +1097,8 @@ public final class PageStore implements AutoCloseable {
               () -> {
                 final long t0 = System.nanoTime();
                 long n = 0;
+                // a scan in key order, which is mostly file order after a sync: read ahead
+                scanOpened();
                 try (v) {
                   for (final KeyCursor c = v.cursor(t).first(); c.isValid(); c.next()) {
                     if (closed.get()) {
@@ -1035,6 +1118,8 @@ public final class PageStore implements AutoCloseable {
                   if (!closed.get()) {
                     LOG.warn("key filter for tree {} not built: {}", hex, e.toString());
                   }
+                } finally {
+                  scanClosed();
                 }
               },
               "pagestore-keyfilter-" + hex);
@@ -1418,6 +1503,40 @@ public final class PageStore implements AutoCloseable {
     }
   }
 
+  // the point reads counted at the last log, per tree and outcome
+  private final long[] readsLogged = new long[TREE_SLOTS * 3];
+
+  /** Logs how the point reads since the last log ended: found, absent, ruled out by a filter. */
+  private void logReadOutcomes(final double seconds) {
+    final StringBuilder b = new StringBuilder();
+    for (int t = 0; t < treeIds.size() && t < TREE_SLOTS; t++) {
+      final long[] d = new long[3];
+      for (int k = 0; k < 3; k++) {
+        final long now = reads[t * 3 + k].sum();
+        d[k] = now - readsLogged[t * 3 + k];
+        readsLogged[t * 3 + k] = now;
+      }
+      final long all = d[0] + d[1] + d[2];
+      if (all == 0) {
+        continue;
+      }
+      b.append(
+          String.format(
+              "%s tree %s: %d found, %d absent after a lookup (%.1f%%), %d ruled out by the key"
+                  + " filter (%.1f%%)",
+              b.length() == 0 ? "" : " |",
+              treeLabel(t),
+              d[READ_FOUND],
+              d[READ_ABSENT],
+              100.0 * d[READ_ABSENT] / all,
+              d[READ_FILTERED],
+              100.0 * d[READ_FILTERED] / all));
+    }
+    if (b.length() > 0) {
+      LOG.info("point reads in the last {} s:{}", Math.round(seconds), b);
+    }
+  }
+
   /** Logs and resets the read statistics, every READ_STATS_SECONDS. On the syncer thread. */
   private void logReadStats() {
     final java.util.concurrent.atomic.LongAdder[][] s = readStats;
@@ -1428,6 +1547,7 @@ public final class PageStore implements AutoCloseable {
     final double seconds = (now - readStatsAt) / 1e9;
     readStatsAt = now;
     logCacheStats(seconds);
+    logReadOutcomes(seconds);
     final StringBuilder b = new StringBuilder();
     for (int t = 0; t < s.length; t++) {
       final long n = s[t][0].sumThenReset();
@@ -1733,13 +1853,27 @@ public final class PageStore implements AutoCloseable {
 
   // a bulk load writes and scans trees in key order, where read-ahead pays; at the head it does not
   private void bulkLoadOpened() {
-    if (bulkLoadsOpen.incrementAndGet() == 1) {
+    bulkLoadsOpen.incrementAndGet();
+    scanOpened();
+  }
+
+  private void bulkLoadClosed() {
+    bulkLoadsOpen.decrementAndGet();
+    scanClosed();
+  }
+
+  // work that reads trees in key order: bulk loads, and the scans that build key filters
+  private final java.util.concurrent.atomic.AtomicInteger scansOpen =
+      new java.util.concurrent.atomic.AtomicInteger();
+
+  private void scanOpened() {
+    if (scansOpen.incrementAndGet() == 1) {
       file.readAhead(true);
     }
   }
 
-  private void bulkLoadClosed() {
-    if (bulkLoadsOpen.decrementAndGet() == 0) {
+  private void scanClosed() {
+    if (scansOpen.decrementAndGet() == 0) {
       file.readAhead(false);
     }
   }
@@ -3139,7 +3273,7 @@ public final class PageStore implements AutoCloseable {
     if (!closed.compareAndSet(false, true)) {
       return;
     }
-    for (final Thread tr : new Thread[] {trimmer, shrinker}) {
+    for (final Thread tr : new Thread[] {trimmer, shrinker, branchKeeper}) {
       if (tr != null) {
         tr.interrupt();
         try {
