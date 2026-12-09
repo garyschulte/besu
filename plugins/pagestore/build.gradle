@@ -120,6 +120,9 @@ tasks.named('test') {
   systemProperty 'pagestore.filterKeys', '2000'
   // a small branch cache: collisions, evictions and reuse of cached page ids
   systemProperty 'pagestore.branchCacheMB', '1'
+  // an entry cache of about a hundred entries: hits, and entries dropped for room all the time
+  systemProperty 'pagestore.entryCacheMB', '1'
+  systemProperty 'pagestore.entryCacheEntryBytes', '8192'
   // checkpoints apply in steps of a few operations with read-ahead, as big ones do
   systemProperty 'pagestore.applyChunk', '64'
   systemProperty 'pagestore.prefetchThreads', '4'

@@ -343,6 +343,35 @@ public final class PageStore implements AutoCloseable {
       blobTree[t] = blobTrees.stream().anyMatch(c -> Arrays.equals(c, id));
     }
     bulkLoads = new java.util.concurrent.atomic.AtomicIntegerArray(treeIds.size());
+    entryCached = new boolean[treeIds.size()];
+    if (ENTRY_CACHE_BYTES > 0) {
+      final String only = System.getProperty("pagestore.entryCacheTrees", "");
+      final StringBuilder names = new StringBuilder();
+      for (int t = 0; t < entryCached.length; t++) {
+        final String hex = java.util.HexFormat.of().formatHex(treeIds.get(t));
+        // by default every tree but those of large values, which the cache does not keep
+        entryCached[t] =
+            only.isBlank() ? !blobTree[t] : Arrays.asList(only.split(",")).contains(hex);
+        if (entryCached[t]) {
+          names.append(names.length() == 0 ? "" : ",").append(treeLabel(t));
+        }
+      }
+      entryCache =
+          new EntryCache(ENTRY_CACHE_BYTES, ENTRY_CACHE_ENTRY_BYTES, ENTRY_CACHE_MAX_VALUE);
+      cacheStats = new java.util.concurrent.atomic.LongAdder[treeIds.size() * 3];
+      for (int i = 0; i < cacheStats.length; i++) {
+        cacheStats[i] = new java.util.concurrent.atomic.LongAdder();
+      }
+      LOG.info(
+          "entry cache: {} MB for {} entries, trees {}, writes {}",
+          ENTRY_CACHE_BYTES >> 20,
+          entryCache.capacity(),
+          names,
+          ENTRY_CACHE_ONLY_KNOWN ? "update entries already cached" : "are cached");
+    } else {
+      entryCache = null;
+      cacheStats = null;
+    }
     wal.open(Math.max(metaWalSeq, lastWalSeq() + 1));
     replay();
     checkpointSync();
@@ -1224,13 +1253,130 @@ public final class PageStore implements AutoCloseable {
     if (b != Runs.MISSING) {
       return b == null ? null : decode(tree, b);
     }
+    final EntryCache c = entryCache;
+    if (c == null || !entryCached[tree]) {
+      return decode(tree, readPages(tree, pagesOf(r, tree, key), key));
+    }
+    // a graft's entries are not in the pages the cache stands for yet
+    final BTree.Graft g = r.hasPending(tree) ? r.graft(tree, key) : null;
+    if (g != null || !c.usableAt(r.version)) {
+      cacheStats[tree * 3 + CACHE_BYPASSED].increment();
+      return decode(tree, readPages(tree, g != null ? g.root() : r.roots[tree], key));
+    }
+    final long hash = EntryCache.hash(tree, key);
+    final byte[] cached = c.get(tree, key, hash, r.version);
+    if (cached != null) {
+      cacheStats[tree * 3 + CACHE_HIT].increment();
+      if (cached == EntryCache.ABSENT) {
+        return null;
+      }
+      final byte[] value = decode(tree, cached);
+      // the cached array stays the cache's own
+      return value == cached ? cached.clone() : value;
+    }
+    cacheStats[tree * 3 + CACHE_MISS].increment();
+    final byte[] stored = readPages(tree, r.roots[tree], key);
+    c.add(tree, key, hash, stored, r.version);
+    final byte[] value = decode(tree, stored);
+    return value == stored && stored != null ? stored.clone() : value;
+  }
+
+  private byte[] readPages(final int tree, final long root, final byte[] key) {
     if (!READ_STATS) {
-      return decode(tree, btree.get(pagesOf(r, tree, key), key));
+      return btree.get(root, key);
     }
     final long t0 = System.nanoTime();
-    final byte[] stored = btree.get(pagesOf(r, tree, key), key);
+    final byte[] stored = btree.get(root, key);
     countRead(tree, System.nanoTime() - t0);
-    return decode(tree, stored);
+    return stored;
+  }
+
+  // ---- the entry cache: see EntryCache ----
+  private static final long ENTRY_CACHE_BYTES = Long.getLong("pagestore.entryCacheMB", 0) << 20;
+  // the size expected of a key and its value together, which sizes the table
+  private static final int ENTRY_CACHE_ENTRY_BYTES =
+      Integer.getInteger("pagestore.entryCacheEntryBytes", 128);
+  private static final int ENTRY_CACHE_MAX_VALUE =
+      Integer.getInteger("pagestore.entryCacheMaxValue", 1024);
+  // whether a checkpoint's entries only replace those cached already, or are all cached
+  private static final boolean ENTRY_CACHE_ONLY_KNOWN =
+      "update".equals(System.getProperty("pagestore.entryCacheWrites"));
+  private static final int CACHE_HIT = 0;
+  private static final int CACHE_MISS = 1;
+  private static final int CACHE_BYPASSED = 2;
+  private final EntryCache entryCache; // null: none
+  private final boolean[] entryCached; // per tree
+  private final java.util.concurrent.atomic.LongAdder[] cacheStats; // per tree: CACHE_*
+
+  /**
+   * Puts the entries a checkpoint applied to the pages into the entry cache, before its roots are
+   * published: from then on readers find these keys in the pages, not in the buffer. Readers of
+   * states older than the frozen one do not hold all of these commits and stop using the cache.
+   */
+  private void cacheApplied(final Roots frozen, final BTree.Ops[] applied) {
+    final EntryCache c = entryCache;
+    c.raise(frozen.version);
+    // a bulk load writes more than is worth caching, and grafts put whole ranges into the pages
+    boolean clear = bulkLoadsOpen.get() > 0;
+    for (int t = 0; t < frozen.frozen.length && !clear; t++) {
+      clear = frozen.frozen[t] != null && frozen.frozen[t].graftCount() > 0;
+    }
+    if (clear) {
+      c.clear();
+      return;
+    }
+    for (int t = 0; t < applied.length; t++) {
+      final BTree.Ops o = applied[t];
+      if (o != null && entryCached[t]) {
+        for (int k = 0; k < o.size(); k++) {
+          c.written(t, o.keys()[k], o.vals()[k], ENTRY_CACHE_ONLY_KNOWN);
+        }
+      }
+    }
+  }
+
+  /** Reads answered by the entry cache since its statistics were last logged. */
+  public long entryCacheHits() {
+    long n = 0;
+    for (int t = 0; cacheStats != null && t < entryCached.length; t++) {
+      n += cacheStats[t * 3 + CACHE_HIT].sum();
+    }
+    return n;
+  }
+
+  /** Logs and resets the entry cache's statistics. On the syncer thread. */
+  private void logCacheStats(final double seconds) {
+    final EntryCache c = entryCache;
+    if (c == null) {
+      return;
+    }
+    final StringBuilder b = new StringBuilder();
+    for (int t = 0; t < entryCached.length; t++) {
+      final long hit = cacheStats[t * 3 + CACHE_HIT].sumThenReset();
+      final long miss = cacheStats[t * 3 + CACHE_MISS].sumThenReset();
+      final long bypassed = cacheStats[t * 3 + CACHE_BYPASSED].sumThenReset();
+      if (hit + miss + bypassed == 0) {
+        continue;
+      }
+      b.append(
+          String.format(
+              "%s tree %s: %d hits (%.0f/s, %.1f%%), %d misses, %d not allowed",
+              b.length() == 0 ? "" : " |",
+              treeLabel(t),
+              hit,
+              hit / seconds,
+              100.0 * hit / (hit + miss + bypassed),
+              miss,
+              bypassed));
+    }
+    LOG.info(
+        "entry cache in the last {} s: {} entries of {}, {} MB, {} dropped for room;{}",
+        Math.round(seconds),
+        c.entries(),
+        c.capacity(),
+        c.bytes() >> 20,
+        c.evictedThenReset(),
+        b);
   }
 
   // ---- read statistics per tree: where the reads that wait for the disk go ----
@@ -1281,6 +1427,7 @@ public final class PageStore implements AutoCloseable {
     }
     final double seconds = (now - readStatsAt) / 1e9;
     readStatsAt = now;
+    logCacheStats(seconds);
     final StringBuilder b = new StringBuilder();
     for (int t = 0; t < s.length; t++) {
       final long n = s[t][0].sumThenReset();
@@ -1318,6 +1465,17 @@ public final class PageStore implements AutoCloseable {
     final byte[] b = r.find(tree, key);
     if (b != Runs.MISSING) {
       return b != null;
+    }
+    final EntryCache c = entryCache;
+    if (c != null
+        && entryCached[tree]
+        && c.usableAt(r.version)
+        && !(r.hasPending(tree) && r.graft(tree, key) != null)) {
+      final byte[] cached = c.get(tree, key, EntryCache.hash(tree, key), r.version);
+      if (cached != null) {
+        cacheStats[tree * 3 + CACHE_HIT].increment();
+        return cached != EntryCache.ABSENT;
+      }
     }
     if (!READ_STATS) {
       return btree.contains(pagesOf(r, tree, key), key);
@@ -1865,6 +2023,11 @@ public final class PageStore implements AutoCloseable {
 
   /** Publishes new roots, keeping the buffered commits. Under the write lock, no apply running. */
   private void publishRoots(final long version, final long[] roots) {
+    if (entryCache != null) {
+      // pages changed outside a checkpoint: nothing cached is known to hold
+      entryCache.raise(version);
+      entryCache.clear();
+    }
     synchronized (publishLock) {
       final Roots c = current;
       current = new Roots(version, c.seq, c.applied, roots, c.active, c.frozen);
@@ -2530,6 +2693,7 @@ public final class PageStore implements AutoCloseable {
     final VersionAlloc alloc = new VersionAlloc(applyStaging, frees);
     long ops = 0;
     final long[] grafts = new long[3]; // grafted, their leaves, merged instead
+    final BTree.Ops[] appliedOps = new BTree.Ops[frozen.frozen.length];
     promote();
     try {
       for (int t = 0; t < frozen.frozen.length; t++) {
@@ -2541,6 +2705,7 @@ public final class PageStore implements AutoCloseable {
           }
           final BTree.Ops merged = frozen.frozen[t].merged();
           ops += merged.size();
+          appliedOps[t] = merged;
           roots[t] = applyWithReadAhead(roots[t], merged, alloc);
         }
       }
@@ -2557,6 +2722,9 @@ public final class PageStore implements AutoCloseable {
       blobs.flush();
       // before the free pages are persisted below
       alloc.done();
+    }
+    if (entryCache != null) {
+      cacheApplied(frozen, appliedOps);
     }
     // publish: a new version, as readers of the earlier ones may visit the pages this drops
     final long version;
