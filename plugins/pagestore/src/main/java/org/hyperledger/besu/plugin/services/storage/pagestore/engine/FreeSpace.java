@@ -83,6 +83,10 @@ final class FreeSpace {
   // so that the file can be cut at the fence once every page past it is free. The free pages past
   // the fence are kept in fenced, apart from the reusable ones (which all lie below the fence).
   private int fence = Integer.MAX_VALUE;
+  // while fenced: the pages just below the cut kept for the free-page bitmaps, which need one run
+  // of pages each. The shrink moves the pages in use there away, and nothing else is put there.
+  private int bitmapFrom = Integer.MAX_VALUE;
+  private int bitmapTo = Integer.MAX_VALUE;
   private final BitSet fenced = new BitSet();
   private long fencedPages;
   // pages whose subtree holds no page at or past the fence: the shrink's walk does not descend
@@ -179,13 +183,75 @@ final class FreeSpace {
   }
 
   /**
+   * Keeps pages [from, to), past the fence and up to the cut, for the free-page bitmaps (see {@link
+   * #allocateBitmap}). After {@link #setFence}.
+   */
+  void setBitmapArea(final int from, final int to) {
+    bitmapFrom = from;
+    bitmapTo = to;
+  }
+
+  /**
+   * Allocates the run of n pages a free-page bitmap takes. While the file shrinks: from the pages
+   * kept for the bitmaps; while pages in use still break those up, from the reusable pages or from
+   * the highest free run past the fence, which the next bitmaps leave again. The file grows by a
+   * bitmap only if no free run anywhere fits one: a checkpoint that appended its bitmap would make
+   * the next one larger, and so on.
+   */
+  long allocateBitmap(final int n) {
+    if (fence == Integer.MAX_VALUE) {
+      return allocate(n);
+    }
+    int i = fenced.nextSetBit(bitmapFrom);
+    while (i >= 0 && i < bitmapTo) {
+      final int end = Math.min(fenced.nextClearBit(i), bitmapTo);
+      if (end - i >= n) {
+        return takeFenced(i, n);
+      }
+      i = fenced.nextSetBit(end);
+    }
+    final long r = allocateReusable(n);
+    if (r >= 0) {
+      return r;
+    }
+    int top = fenced.length();
+    while (top > fence) {
+      final int hi = fenced.previousSetBit(top - 1);
+      if (hi < fence) {
+        break;
+      }
+      final int lo = Math.max(fenced.previousClearBit(hi) + 1, fence);
+      if (hi + 1 - lo >= n) {
+        return takeFenced(hi + 1 - n, n);
+      }
+      top = lo;
+    }
+    return allocateFresh(n);
+  }
+
+  private long takeFenced(final int at, final int n) {
+    fenced.clear(at, at + n);
+    fencedPages -= n;
+    bornSinceCapture.set(at, at + n);
+    return at;
+  }
+
+  /**
    * Takes n contiguous pages from the free pages past the fence, the lowest first, or returns -1:
    * for writes that find no room below it. The shrink moves them below the fence later.
    */
   private long allocateFenced(final int n) {
     int i = fenced.nextSetBit(fence);
     for (int tries = 0; i >= 0 && tries < 4096; tries++) {
-      final int end = fenced.nextClearBit(i);
+      if (i >= bitmapFrom && i < bitmapTo) {
+        // not among the pages kept for the bitmaps
+        i = fenced.nextSetBit(bitmapTo);
+        continue;
+      }
+      int end = fenced.nextClearBit(i);
+      if (i < bitmapFrom && end > bitmapFrom) {
+        end = bitmapFrom;
+      }
       if (end - i >= n) {
         fenced.clear(i, i + n);
         fencedPages -= n;
@@ -387,6 +453,8 @@ final class FreeSpace {
     fenced.clear();
     fencedPages = 0;
     fence = Integer.MAX_VALUE;
+    bitmapFrom = Integer.MAX_VALUE;
+    bitmapTo = Integer.MAX_VALUE;
     clean.clear();
   }
 
@@ -465,6 +533,8 @@ final class FreeSpace {
     clean.clear(at, Math.max(at, clean.length()));
     nextPid = at;
     fence = Integer.MAX_VALUE;
+    bitmapFrom = Integer.MAX_VALUE;
+    bitmapTo = Integer.MAX_VALUE;
     runCursor = Math.min(runCursor, at);
     return nextPid;
   }

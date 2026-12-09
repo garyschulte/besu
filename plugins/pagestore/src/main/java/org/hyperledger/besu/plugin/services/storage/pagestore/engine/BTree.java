@@ -142,6 +142,16 @@ public final class BTree {
     if (e >>> 8 == root) {
       return (int) (e & 0xFF);
     }
+    return measuredHeight(root);
+  }
+
+  /**
+   * The height of the tree at root, counted from its pages and not taken from the cache: a page
+   * that was the root of one tree may become the root of another of a different height, which
+   * readers notice and writers that go by the height must not meet.
+   */
+  private int measuredHeight(final long root) {
+    final int slot = (int) (root ^ (root >>> 17)) & 255;
     int h = 1;
     long pid = root;
     while (true) {
@@ -487,7 +497,7 @@ public final class BTree {
       r.lastClean = true;
       return 0;
     }
-    return relocateNode(root, height(root) - 1, r, alloc);
+    return relocateNode(root, measuredHeight(root) - 1, r, alloc);
   }
 
   /** Whether the tree the last {@link #relocate} walked lies wholly below the limit. */

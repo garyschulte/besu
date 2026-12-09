@@ -688,17 +688,22 @@ public final class PageStore implements AutoCloseable {
     // scattered free pages below cannot give: the free-page bitmaps the checkpoints write, and
     // runs of overflow pages. Pages there stay; only pages past the cut are moved. Without room
     // enough, such runs land past the cut faster than the moves and the readers let them go.
-    final long zone =
-        Math.min(target / 16, Math.max((BITMAP_RUNS + 1) * bitmapPages, file.pagesPerChunk()));
-    final long fenceAt = target - zone;
+    // Just below the cut, pages are kept for the bitmaps alone: each is one run of pages, and
+    // they must not end up past the cut, where the last one written would hold the cut off for
+    // good. The pages in use there are moved away like the ones past the cut.
+    final long bitmapArea = Math.min(target / 16, (BITMAP_RUNS + 1) * bitmapPages);
+    final long limit = target - bitmapArea;
+    final long zone = Math.min(target / 16, file.pagesPerChunk());
+    final long fenceAt = limit - zone;
     final long toMove;
     synchronized (free) {
       if (!free.setFence((int) fenceAt, (int) bitmapPages, BITMAP_RUNS)) {
         nextShrinkAttempt = System.nanoTime() + SHRINK_RETRY_SECONDS * 1_000_000_000L;
         return false;
       }
+      free.setBitmapArea((int) limit, (int) target);
       toMove =
-          Math.max(0, free.nextPid() - target) - free.fencedFrom(target) - free.pendingFrom(target);
+          Math.max(0, free.nextPid() - limit) - free.fencedFrom(limit) - free.pendingFrom(limit);
     }
     if (treeLeaves == null) {
       treeLeaves = new long[scan.length];
@@ -713,7 +718,7 @@ public final class PageStore implements AutoCloseable {
     scanLeaves = scan;
     scanGen++;
     shrinkCut = target;
-    relocateLimit = target;
+    relocateLimit = limit;
     final StringBuilder scanned = new StringBuilder();
     for (int t = 0; t < scan.length; t++) {
       if (scan[t]) {
@@ -1219,7 +1224,94 @@ public final class PageStore implements AutoCloseable {
     if (b != Runs.MISSING) {
       return b == null ? null : decode(tree, b);
     }
-    return decode(tree, btree.get(pagesOf(r, tree, key), key));
+    if (!READ_STATS) {
+      return decode(tree, btree.get(pagesOf(r, tree, key), key));
+    }
+    final long t0 = System.nanoTime();
+    final byte[] stored = btree.get(pagesOf(r, tree, key), key);
+    countRead(tree, System.nanoTime() - t0);
+    return decode(tree, stored);
+  }
+
+  // ---- read statistics per tree: where the reads that wait for the disk go ----
+  private static final boolean READ_STATS =
+      !"false".equals(System.getProperty("pagestore.readStats"));
+  // a read of the tree's pages that took longer waited for the disk, or nearly always did
+  private static final long SLOW_READ_NANOS = Long.getLong("pagestore.slowReadMicros", 150) * 1000;
+  private static final long READ_STATS_SECONDS = Long.getLong("pagestore.readStatsSeconds", 600);
+  // per tree: reads of its pages, their time, the slow ones and theirs
+  private volatile java.util.concurrent.atomic.LongAdder[][] readStats;
+  private long readStatsAt = System.nanoTime();
+
+  private void countRead(final int tree, final long nanos) {
+    java.util.concurrent.atomic.LongAdder[][] s = readStats;
+    if (s == null || tree >= s.length) {
+      synchronized (this) {
+        s = readStats;
+        if (s == null || tree >= s.length) {
+          final java.util.concurrent.atomic.LongAdder[][] grown =
+              new java.util.concurrent.atomic.LongAdder[treeIds.size()][4];
+          for (int t = 0; t < grown.length; t++) {
+            for (int k = 0; k < 4; k++) {
+              grown[t][k] =
+                  s != null && t < s.length ? s[t][k] : new java.util.concurrent.atomic.LongAdder();
+            }
+          }
+          readStats = s = grown;
+        }
+      }
+      if (tree >= s.length) {
+        return;
+      }
+    }
+    s[tree][0].increment();
+    s[tree][1].add(nanos);
+    if (nanos >= SLOW_READ_NANOS) {
+      s[tree][2].increment();
+      s[tree][3].add(nanos);
+    }
+  }
+
+  /** Logs and resets the read statistics, every READ_STATS_SECONDS. On the syncer thread. */
+  private void logReadStats() {
+    final java.util.concurrent.atomic.LongAdder[][] s = readStats;
+    final long now = System.nanoTime();
+    if (s == null || now - readStatsAt < READ_STATS_SECONDS * 1_000_000_000L) {
+      return;
+    }
+    final double seconds = (now - readStatsAt) / 1e9;
+    readStatsAt = now;
+    final StringBuilder b = new StringBuilder();
+    for (int t = 0; t < s.length; t++) {
+      final long n = s[t][0].sumThenReset();
+      final long ns = s[t][1].sumThenReset();
+      final long slow = s[t][2].sumThenReset();
+      final long slowNs = s[t][3].sumThenReset();
+      if (n == 0) {
+        continue;
+      }
+      b.append(
+          String.format(
+              "%s tree %s: %d reads (%.0f/s), %.1f s in all; %d slow (%.0f/s, %.2f%%), %.1f s,"
+                  + " %.2f ms each",
+              b.length() == 0 ? "" : " |",
+              treeLabel(t),
+              n,
+              n / seconds,
+              ns / 1e9,
+              slow,
+              slow / seconds,
+              100.0 * slow / n,
+              slowNs / 1e9,
+              slow == 0 ? 0 : slowNs / 1e6 / slow));
+    }
+    if (b.length() > 0) {
+      LOG.info(
+          "reads of tree pages in the last {} s (slow: {} µs or more):{}",
+          Math.round(seconds),
+          SLOW_READ_NANOS / 1000,
+          b);
+    }
   }
 
   private boolean has(final Roots r, final int tree, final byte[] key) {
@@ -1227,7 +1319,13 @@ public final class PageStore implements AutoCloseable {
     if (b != Runs.MISSING) {
       return b != null;
     }
-    return btree.contains(pagesOf(r, tree, key), key);
+    if (!READ_STATS) {
+      return btree.contains(pagesOf(r, tree, key), key);
+    }
+    final long t0 = System.nanoTime();
+    final boolean found = btree.contains(pagesOf(r, tree, key), key);
+    countRead(tree, System.nanoTime() - t0);
+    return found;
   }
 
   /** The root of the pages that hold key in state r: a graft's, if its range holds key. */
@@ -2492,7 +2590,7 @@ public final class PageStore implements AutoCloseable {
       int fl = got[0];
       if (flAt < 0) {
         fl = roomy;
-        flAt = free.allocate(fl);
+        flAt = free.allocateBitmap(fl);
       }
       words = free.snapshotAllFree();
       if (words.length == 0) {
@@ -2553,6 +2651,7 @@ public final class PageStore implements AutoCloseable {
             synchronized (free) {
               completed++;
             }
+            logReadStats();
             if (DROP_FREED) {
               // the trees this checkpoint replaced them in are durable now
               dropFreed(frees);

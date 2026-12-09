@@ -572,6 +572,13 @@ public final class PageFile implements AutoCloseable {
         // marked before the write: a sync called after the write returns covers it
         synchronized (dirty) {
           dirty.set(chunk);
+          if (SYNC_PAGES_PER_SECOND > 0) {
+            if (writtenCount == written.length) {
+              written = Arrays.copyOf(written, written.length * 2);
+            }
+            // the first page and the number of pages, which is far below 2^20
+            written[writtenCount++] = (pos >>> pageShift) << 20 | (n + pageSize - 1) >>> pageShift;
+          }
         }
         final RandomAccessFile raf = files[chunk];
         synchronized (raf) {
@@ -596,11 +603,17 @@ public final class PageFile implements AutoCloseable {
     synchronized (syncLock) {
       final BitSet toSync;
       final boolean dir;
+      final long[] ranges;
       synchronized (dirty) {
         toSync = (BitSet) dirty.clone();
         dirty.clear();
         dir = created;
         created = false;
+        ranges = Arrays.copyOf(written, writtenCount);
+        writtenCount = 0;
+      }
+      if (ranges.length > 0) {
+        writeBackPaced(ranges);
       }
       final RandomAccessFile[] fs = files;
       try {
@@ -614,6 +627,84 @@ public final class PageFile implements AutoCloseable {
         throw new UncheckedIOException(e);
       }
       return toSync.cardinality();
+    }
+  }
+
+  // Pages a second that a sync hands to the device, from -Dpagestore.syncPagesPerSecond (0: all at
+  // once, with the fsync). A checkpoint's pages are thousands of single pages all over the file:
+  // written at once they take every operation the volume allows for seconds, and the reads of a
+  // block running then wait behind them. Paced, they take a share of it for longer.
+  private static final long SYNC_PAGES_PER_SECOND = Long.getLong("pagestore.syncPagesPerSecond", 0);
+  // sync_file_range(fd, offset, nbytes, flags): Linux only
+  private static final java.lang.invoke.MethodHandle SYNC_FILE_RANGE =
+      LINKER
+          .defaultLookup()
+          .find("sync_file_range")
+          .map(
+              f ->
+                  LINKER.downcallHandle(
+                      f,
+                      java.lang.foreign.FunctionDescriptor.of(
+                          java.lang.foreign.ValueLayout.JAVA_INT,
+                          java.lang.foreign.ValueLayout.JAVA_INT,
+                          java.lang.foreign.ValueLayout.JAVA_LONG,
+                          java.lang.foreign.ValueLayout.JAVA_LONG,
+                          java.lang.foreign.ValueLayout.JAVA_INT)))
+          .orElse(null);
+  private static final int SYNC_FILE_RANGE_WRITE = 2;
+  // the runs of pages written since the last sync: first page << 20 | pages. Guarded by dirty.
+  private long[] written = new long[1024];
+  private int writtenCount;
+
+  /**
+   * Starts the write-back of the pages written since the last sync, in file order and no faster
+   * than SYNC_PAGES_PER_SECOND; the fsync that follows waits for it and finds little left to do.
+   */
+  private void writeBackPaced(final long[] ranges) {
+    if (SYNC_FILE_RANGE == null) {
+      return;
+    }
+    Arrays.sort(ranges);
+    final long start = System.nanoTime();
+    long issued = 0;
+    long sinceCheck = 0;
+    try {
+      for (final long r : ranges) {
+        long at = r >>> 20;
+        long left = r & 0xFFFFF;
+        while (left > 0) {
+          final int chunk = (int) (at >>> chunkShift);
+          final long inChunk = Math.min(left, pagesPerChunk() - (at & pageInChunkMask));
+          final int fd;
+          synchronized (punchLock) {
+            fd = rwFd(chunk);
+          }
+          final int rc =
+              (int)
+                  SYNC_FILE_RANGE.invokeExact(
+                      fd, offset(at), inChunk << pageShift, SYNC_FILE_RANGE_WRITE);
+          if (rc != 0) {
+            // not supported by this file system: the fsync writes them
+            return;
+          }
+          at += inChunk;
+          left -= inChunk;
+          issued += inChunk;
+          sinceCheck += inChunk;
+        }
+        if (sinceCheck >= 64) {
+          sinceCheck = 0;
+          final long due = start + issued * 1_000_000_000L / SYNC_PAGES_PER_SECOND;
+          final long wait = due - System.nanoTime();
+          if (wait > 0) {
+            Thread.sleep(wait / 1_000_000L, (int) (wait % 1_000_000L));
+          }
+        }
+      }
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (final Throwable t) {
+      // the fsync writes what is left
     }
   }
 

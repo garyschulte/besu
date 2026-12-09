@@ -131,6 +131,39 @@ class FreeSpaceTest {
   }
 
   @Test
+  void bitmapsHaveTheirOwnPagesBelowTheCutAndNeverGrowTheFile() {
+    try (PageFile file = new PageFile(dir.resolve("p"), 4096)) {
+      final FreeSpace f = new FreeSpace(file, 2);
+      f.allocateFresh(1000); // pages 2..1001
+      f.unallocate(100, 3);
+      f.unallocate(520, 30); // past the fence, below the pages kept for the bitmaps
+      f.unallocate(610, 25); // among them: 600..639
+      f.unallocate(700, 20);
+      f.unallocate(900, 90);
+      assertThat(f.setFence(500, 20, 0)).isTrue();
+      f.setBitmapArea(600, 640);
+      // a bitmap takes the pages kept for it
+      assertThat(f.allocateBitmap(20)).isEqualTo(610);
+      // nothing else does: a writer with no room below the fence gets other pages past it
+      assertThat(f.allocate(4)).isEqualTo(520);
+      assertThat(f.allocate(28)).isEqualTo(900);
+      assertThat(f.allocateBelow(5, 600)).isEqualTo(524);
+      // while the pages kept for the bitmaps are taken, a bitmap takes the highest free run
+      // that fits, not new pages at the end of the file
+      assertThat(f.allocateBitmap(20)).isEqualTo(970);
+      assertThat(f.allocateBitmap(20)).isEqualTo(950);
+      assertThat(f.allocateBitmap(20)).isEqualTo(930);
+      assertThat(f.allocateBitmap(20)).isEqualTo(700);
+      assertThat(f.nextPid()).isEqualTo(1002);
+      // freed again, the pages kept for the bitmaps serve the next one
+      f.unallocate(610, 20);
+      assertThat(f.allocateBitmap(20)).isEqualTo(610);
+      // only with no run anywhere does the file grow
+      assertThat(f.allocateBitmap(40)).isEqualTo(1002);
+    }
+  }
+
+  @Test
   void liftedFenceMakesThePagesPastItReusableAgain() {
     try (PageFile file = new PageFile(dir.resolve("p"), 4096)) {
       final FreeSpace f = new FreeSpace(file, 2);
