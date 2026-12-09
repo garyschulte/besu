@@ -1118,6 +1118,68 @@ class PageStoreModelTest {
   }
 
   @Test
+  void aRunWithNoRoomBelowTheTargetGoesToTheBlobLog() throws Exception {
+    PageStore store = open(4096);
+    final Random r = new Random(21);
+    final TreeMap<Key, byte[]> model = new TreeMap<>();
+    // values of one overflow page each, every other one deleted again: the free pages below the
+    // target are single pages, and no run of pages fits between them
+    final List<byte[]> keys = new ArrayList<>();
+    for (int round = 0; round < 4; round++) {
+      final Batch b = new Batch(TREES.size());
+      for (int i = 0; i < 1000; i++) {
+        final byte[] k = new byte[] {(byte) round, (byte) (i >> 8), (byte) i};
+        final byte[] v = new byte[3000];
+        r.nextBytes(v);
+        b.put(0, k, v);
+        keys.add(k);
+        model.put(new Key(k), v);
+      }
+      store.commit(b);
+      store.checkpointSync();
+    }
+    final Batch del = new Batch(TREES.size());
+    for (int i = 0; i < keys.size(); i += 2) {
+      del.delete(0, keys.get(i));
+      model.remove(new Key(keys.get(i)));
+    }
+    store.commit(del);
+    for (int i = 0; i < 3; i++) {
+      store.checkpointSync();
+    }
+    // large values, written last: their runs lie at the end of the file
+    final Batch big = new Batch(TREES.size());
+    for (int i = 0; i < 20; i++) {
+      final byte[] k = new byte[] {9, (byte) i};
+      final byte[] v = new byte[60_000 + r.nextInt(5000)];
+      r.nextBytes(v);
+      big.put(0, k, v);
+      model.put(new Key(k), v);
+    }
+    store.commit(big);
+    for (int i = 0; i < 3; i++) {
+      store.checkpointSync();
+    }
+    assertThat(store.blobBytes()).isZero();
+    final long before = store.pageCount();
+    final long target = before - 20 * 15 - 200;
+    assertThat(store.startShrink(target)).isTrue();
+    for (int i = 0; i < 200 && store.shrinkTarget() != 0; i++) {
+      store.checkpointSyncRelocating();
+      store.shrinkStep();
+    }
+    // the file is cut although no run of 15 free pages lay below the target
+    assertThat(store.shrinkTarget()).isZero();
+    assertThat(store.pageCount()).isLessThanOrEqualTo(target);
+    assertThat(store.blobBytes()).isPositive();
+    verifyTree(store, 0, model);
+    store.close();
+    store = open(4096);
+    verifyTree(store, 0, model);
+    store.close();
+  }
+
+  @Test
   void readsAndCommitsPreemptTheShrink() throws Exception {
     final PageStore store = open(4096);
     final Random r = new Random(5);

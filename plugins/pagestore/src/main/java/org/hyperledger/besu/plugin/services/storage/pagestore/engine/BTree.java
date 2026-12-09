@@ -59,6 +59,11 @@ public final class BTree {
       throw new UnsupportedOperationException();
     }
 
+    /** Whether {@link #appendBlob} works here, whatever {@link #blobs} says of new values. */
+    default boolean hasBlobLog() {
+      return false;
+    }
+
     /**
      * Allocates n contiguous pages that end at or below limit, or returns -1 and allocates nothing:
      * for moves, which gain nothing from pages past it.
@@ -565,6 +570,9 @@ public final class BTree {
     return out;
   }
 
+  // in place of the first page of a run's new place: the value goes to the blob log
+  private static final long TO_BLOB = -2;
+
   private long relocateLeaf(final long pid, final Relocation r, final Alloc alloc) {
     final boolean past = pid >= r.limit;
     if (!past && (!r.scanLeaves || r.isClean.test(pid))) {
@@ -607,13 +615,18 @@ public final class BTree {
       return pid;
     }
     // room below the limit for the runs first: a run moved past it again would only be moved
-    // again by the next pass, so one that finds no room stays where it is for now
+    // again by the next pass. A run needs its pages in a row, which free pages scattered by
+    // copy-on-write may never offer: one that finds no room goes to the blob log, which takes a
+    // value of any length (TO_BLOB), or, without one, stays where it is for now.
     final long[] tos = new long[nRuns];
     int placed = 0;
     for (int k = 0; k < nRuns; k++) {
       final int info = Pages.readInfo(s, infoAt(s, 0, runs[k]));
       tos[k] = alloc.allocateBelow(pagesOf(info), r.limit);
-      if (tos[k] < 0) {
+      if (tos[k] < 0 && alloc.hasBlobLog()) {
+        tos[k] = TO_BLOB;
+      }
+      if (tos[k] == -1) {
         r.stuck += pagesOf(info);
       } else {
         placed++;
@@ -629,7 +642,7 @@ public final class BTree {
     MemorySegment.copy(s, 0, d, 0, pageSize);
     boolean clean = out < r.limit;
     for (int k = 0; k < nRuns; k++) {
-      if (tos[k] < 0) {
+      if (tos[k] == -1) {
         clean = false;
         continue;
       }
@@ -638,6 +651,15 @@ public final class BTree {
       final long at = vi + Pages.infoSize(info);
       final long first = s.get(LONG, at);
       final int pages = pagesOf(info);
+      if (tos[k] == TO_BLOB) {
+        // the whole value, its tail in the cell included: the cell keeps its shape, and a reader
+        // that copies the tail over the end of what it read from the log copies the same bytes
+        d.set(LONG, at, alloc.appendBlob(readValue(s, 0, runs[k])));
+        alloc.free(first, pages);
+        r.moved += pages;
+        r.movePages -= pages;
+        continue;
+      }
       final long to = tos[k];
       final MemorySegment run = alloc.stage(to, pages);
       for (int j = 0; j < pages; j++) {

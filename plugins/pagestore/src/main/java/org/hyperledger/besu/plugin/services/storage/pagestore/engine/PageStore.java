@@ -1493,6 +1493,11 @@ public final class PageStore implements AutoCloseable {
       return blobs.append(value);
     }
 
+    @Override
+    public boolean hasBlobLog() {
+      return true;
+    }
+
     VersionAlloc(final long version) {
       this(version, staging);
     }
