@@ -25,27 +25,53 @@ import java.util.concurrent.atomic.AtomicLongArray;
  * which only costs a page read.
  */
 final class KeyFilter {
-  private static final int HASHES = 7;
+  private static final int MAX_HASHES = 7;
   private static final java.lang.invoke.VarHandle LONG_BE =
       java.lang.invoke.MethodHandles.byteArrayViewVarHandle(
           long[].class, java.nio.ByteOrder.BIG_ENDIAN);
-  private static final long MAGIC = 0x5053_4B46_0001L; // "PSKF" v1
+  private static final long MAGIC_V1 = 0x5053_4B46_0001L; // "PSKF" v1: always 7 hashes
+  private static final long MAGIC = 0x5053_4B46_0002L; // v2: the number of hashes follows
   private final AtomicLongArray bits;
   private final long mask; // bit count - 1 (a power of two)
+  private final int hashes;
   // false while the keys the tree held at open are still being added: not consulted until then
   private volatile boolean ready;
 
-  /** A filter sized for about expectedKeys keys at roughly 1% false positives (10 bits a key). */
-  KeyFilter(final long expectedKeys) {
-    long n = Long.highestOneBit(Math.max(1L << 16, expectedKeys * 10 - 1)) << 1;
-    n = Math.min(n, 1L << 36); // 8 GiB of bits at most
+  /**
+   * A filter for about expectedKeys keys with bitsPerKey bits each, rounded up to a power of two:
+   * 10 gives roughly 1% false positives, 5 roughly 10%.
+   */
+  KeyFilter(final long expectedKeys, final int bitsPerKey) {
+    final long n = bitsFor(expectedKeys, bitsPerKey);
     this.bits = new AtomicLongArray((int) (n >>> 6));
     this.mask = n - 1;
+    this.hashes = hashesFor(n, expectedKeys);
   }
 
-  private KeyFilter(final AtomicLongArray bits) {
+  private KeyFilter(final AtomicLongArray bits, final int hashes) {
     this.bits = bits;
     this.mask = (long) bits.length() * 64 - 1;
+    this.hashes = hashes;
+  }
+
+  /** The bits of a filter made for expectedKeys keys with bitsPerKey bits each. */
+  static long bitsFor(final long expectedKeys, final int bitsPerKey) {
+    final long n = Long.highestOneBit(Math.max(1L << 16, expectedKeys * bitsPerKey - 1)) << 1;
+    return Math.min(n, 1L << 36); // 8 GiB of bits at most
+  }
+
+  /** The hashes that rule out the most absent keys with that many bits for that many keys. */
+  static int hashesFor(final long bits, final long expectedKeys) {
+    final long k = Math.round(Math.log(2) * bits / Math.max(1, expectedKeys));
+    return (int) Math.max(1, Math.min(MAX_HASHES, k));
+  }
+
+  long bitCount() {
+    return mask + 1;
+  }
+
+  int hashes() {
+    return hashes;
   }
 
   boolean ready() {
@@ -65,6 +91,7 @@ final class KeyFilter {
       out.writeLong(MAGIC);
       out.writeLong(version);
       out.writeLong(bits.length());
+      out.writeInt(hashes);
       for (int i = 0; i < bits.length(); i++) {
         out.writeLong(bits.get(i));
       }
@@ -84,10 +111,15 @@ final class KeyFilter {
     try (var in =
         new java.io.DataInputStream(
             new java.io.BufferedInputStream(java.nio.file.Files.newInputStream(file), 1 << 20))) {
-      if (in.readLong() != MAGIC || in.readLong() != version) {
+      final long magic = in.readLong();
+      if ((magic != MAGIC && magic != MAGIC_V1) || in.readLong() != version) {
         return null;
       }
       final long words = in.readLong();
+      final int hashes = magic == MAGIC_V1 ? MAX_HASHES : in.readInt();
+      if (hashes < 1 || hashes > MAX_HASHES) {
+        return null;
+      }
       if (words <= 0 || words > (1L << 30) || Long.bitCount(words) != 1) {
         return null;
       }
@@ -95,7 +127,7 @@ final class KeyFilter {
       for (int i = 0; i < words; i++) {
         a.set(i, in.readLong());
       }
-      final KeyFilter f = new KeyFilter(a);
+      final KeyFilter f = new KeyFilter(a, hashes);
       f.ready = true;
       return f;
     } catch (final java.io.IOException e) {
@@ -110,7 +142,7 @@ final class KeyFilter {
   void add(final byte[] key) {
     long h1 = hash(key, 0x9E3779B97F4A7C15L);
     final long h2 = hash(key, 0xC2B2AE3D27D4EB4FL) | 1;
-    for (int i = 0; i < HASHES; i++) {
+    for (int i = 0; i < hashes; i++) {
       final long b = h1 & mask;
       final int w = (int) (b >>> 6);
       final long m = 1L << b;
@@ -126,7 +158,7 @@ final class KeyFilter {
   boolean mightContain(final byte[] key) {
     long h1 = hash(key, 0x9E3779B97F4A7C15L);
     final long h2 = hash(key, 0xC2B2AE3D27D4EB4FL) | 1;
-    for (int i = 0; i < HASHES; i++) {
+    for (int i = 0; i < hashes; i++) {
       final long b = h1 & mask;
       if ((bits.get((int) (b >>> 6)) & (1L << b)) == 0) {
         return false;

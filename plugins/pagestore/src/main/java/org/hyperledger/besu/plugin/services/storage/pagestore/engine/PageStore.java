@@ -1057,12 +1057,15 @@ public final class PageStore implements AutoCloseable {
    * Sets up the key filters of the trees named by -Dpagestore.filterTrees: comma separated hex tree
    * ids, default 07 (code, which a sync probes for mostly absent keys), each optionally followed by
    * the number of keys to size its filter for, as in 08:1200M (default -Dpagestore.filterKeys,
-   * 32M). A filter takes about 10 to 20 bits a key of heap.
+   * 32M), and by the bits to spend on each, as in 08:1200M:5 (default -Dpagestore.filterBitsPerKey,
+   * 10). A filter takes that many bits a key of heap, rounded up to a power of two: 10 let about 1
+   * in 100 lookups of absent keys through to the pages, 5 about 1 in 10. Give the number of keys
+   * the tree really has: the filter is tuned for it.
    *
-   * <p>A filter saved by a clean close at the current version is loaded as is. Otherwise an empty
-   * filter is installed right away, so every later commit adds its keys to it, and a background
-   * thread adds the keys the tree holds now, from a view pinned here; the filter is consulted once
-   * that is done. Opening never waits for a scan of a big tree.
+   * <p>A filter saved by a clean close at the current version is loaded, if it has the size asked
+   * for now. Otherwise an empty filter is installed right away, so every later commit adds its keys
+   * to it, and a background thread adds the keys the tree holds now, from a view pinned here; the
+   * filter is consulted once that is done. Opening never waits for a scan of a big tree.
    */
   private void buildFilters() {
     final KeyFilter[] f = new KeyFilter[treeIds.size()];
@@ -1072,20 +1075,31 @@ public final class PageStore implements AutoCloseable {
       if (item.isBlank()) {
         continue;
       }
-      final String[] parts = item.trim().split(":", 2);
+      final String[] parts = item.trim().split(":", 3);
       final String hex = parts[0];
       final long expectedKeys = parts.length > 1 ? parseCount(parts[1]) : expected;
+      final int bitsPerKey =
+          parts.length > 2
+              ? Integer.parseInt(parts[2].trim())
+              : Integer.getInteger("pagestore.filterBitsPerKey", 10);
+      final long wantedBits = KeyFilter.bitsFor(expectedKeys, bitsPerKey);
       final int t = indexOf(java.util.HexFormat.of().parseHex(hex));
       if (t < 0) {
         continue;
       }
       final KeyFilter saved = KeyFilter.load(filterFile(t), current.applied);
-      if (saved != null) {
+      if (saved != null
+          && saved.bitCount() == wantedBits
+          && saved.hashes() == KeyFilter.hashesFor(wantedBits, expectedKeys)) {
         f[t] = saved;
-        LOG.info("key filter for tree {}: loaded, {} MB", hex, saved.bytes() >> 20);
+        LOG.info(
+            "key filter for tree {}: loaded, {} MB, {} hashes",
+            hex,
+            saved.bytes() >> 20,
+            saved.hashes());
         continue;
       }
-      final KeyFilter kf = new KeyFilter(expectedKeys);
+      final KeyFilter kf = new KeyFilter(expectedKeys, bitsPerKey);
       f[t] = kf;
       if (current.roots[t] == 0) {
         kf.markReady();
@@ -1109,10 +1123,11 @@ public final class PageStore implements AutoCloseable {
                   }
                   kf.markReady();
                   LOG.info(
-                      "key filter for tree {}: {} keys, {} MB, built in {} ms",
+                      "key filter for tree {}: {} keys, {} MB, {} hashes, built in {} ms",
                       hex,
                       n,
                       kf.bytes() >> 20,
+                      kf.hashes(),
                       (System.nanoTime() - t0) / 1_000_000);
                 } catch (final RuntimeException e) {
                   if (!closed.get()) {
